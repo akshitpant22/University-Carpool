@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
+import { socket, connectSocket } from './socket';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import Navbar from './components/Navbar';
 import AuthModal from './components/AuthModal';
@@ -9,6 +10,9 @@ import MyRidesModal from './components/MyRidesModal';
 import SearchRideModal from './components/SearchRideModal';
 import SearchResultsModal from './components/SearchResultsModal';
 import IncomingRequestsModal from './components/IncomingRequestsModal';
+import MyRequestsModal from './components/MyRequestsModal';
+import ActiveRideBar from './components/ActiveRideBar';
+import { api } from './services/api';
 import {
   Search,
   PlusCircle,
@@ -23,7 +27,45 @@ import {
 } from 'lucide-react';
 
 function Dashboard() {
-  const { user, profile } = useAuth();
+  const { user, profile, session } = useAuth();
+  useEffect(() => {
+    const accessToken = session?.access_token;
+
+    if (!user?.id || !accessToken) {
+      socket.disconnect();
+      return;
+    }
+
+    const handleConnect = () => {
+      console.log('[Socket.IO] Connected successfully');
+    };
+
+    const handleRideCancelled = (data) => {
+      alert(data.message);
+      console.log('Ride cancellation received:', data);
+    };
+
+    const handleNewNotification = (notification) => {
+      console.log('New notification received:', notification);
+
+      // Temporary notification display until we build the notification UI.
+      alert(`${notification.title}\n${notification.body}`);
+    };
+
+    socket.on('connect', handleConnect);
+    socket.on('ride_cancelled', handleRideCancelled);
+    socket.on('new_notification', handleNewNotification);
+
+    connectSocket(accessToken);
+
+    return () => {
+      socket.off('connect', handleConnect);
+      socket.off('ride_cancelled', handleRideCancelled);
+      socket.off('new_notification', handleNewNotification);
+      socket.disconnect();
+    };
+  }, [user?.id, session?.access_token]);
+
   const [isAuthOpen, setIsAuthOpen] = useState(false);
   const [isIdUploadOpen, setIsIdUploadOpen] = useState(false);
   const [isVehicleOpen, setIsVehicleOpen] = useState(false);
@@ -34,7 +76,22 @@ function Dashboard() {
   const [isResultsOpen, setIsResultsOpen] = useState(false);
   const [searchData, setSearchData] = useState(null);
   const [searchMeta, setSearchMeta] = useState(null);
+  const [isMyRequestsOpen, setIsMyRequestsOpen] = useState(false);
+  const [activeRideId, setActiveRideId] = useState(null);
 
+  useEffect(() => {
+    if (!user?.id) {
+      setActiveRideId(null);
+      return;
+    }
+    api.get('/rides/mine')
+      .then((res) => {
+        const departed = (res.data?.rides || []).find((r) => r.status === 'departed');
+        setActiveRideId(departed?.id || null);
+      })
+      .catch(() => {});
+  }, [user?.id]);
+  
   const handleFindRide = () => {
     if (!user) {
       setIsAuthOpen(true);
@@ -362,6 +419,17 @@ function Dashboard() {
                   <Users size={16} color="#2563eb" />
                   <span>Incoming Requests</span>
               </button>
+              <button
+                onClick={() => setIsMyRequestsOpen(true)}
+                style={{
+                  padding: '8px 14px', borderRadius: '8px', background: '#f1f5f9',
+                  border: '1px solid #cbd5e1', color: '#1e293b', fontSize: '0.85rem',
+                  fontWeight: '600', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '6px'
+                }}
+              >
+                <Search size={16} color="#2563eb" />
+                <span>My Requests</span>
+              </button>
             </div>
           </div>
         )}
@@ -427,6 +495,7 @@ function Dashboard() {
       <MyRidesModal
         isOpen={isMyRidesOpen}
         onClose={() => setIsMyRidesOpen(false)}
+        onRideDeparted={(rideId) => setActiveRideId(rideId)}
       />
 
       <IncomingRequestsModal
@@ -447,6 +516,17 @@ function Dashboard() {
         searchMeta={searchMeta}
         onModifySearch={() => setIsSearchOpen(true)}
       />
+
+      <MyRequestsModal
+        isOpen={isMyRequestsOpen}
+        onClose={() => setIsMyRequestsOpen(false)}
+      />
+
+      <ActiveRideBar
+        rideId={activeRideId}
+        onCompleted={() => setActiveRideId(null)}
+      />
+      
     </div>
   );
 }
