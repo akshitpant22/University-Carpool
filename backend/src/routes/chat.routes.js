@@ -1,8 +1,8 @@
-
 import express from 'express';
 import { supabaseAdmin } from '../config/supabase.js';
 import { verifyAuth } from '../middleware/auth.js';
 import { getIO } from '../config/socket.js';
+import { createAndEmitNotification } from '../services/notification.service.js';
 
 const router = express.Router();
 
@@ -53,7 +53,6 @@ async function getAcceptedRider(rideId, riderId) {
   return Boolean(data);
 }
 
-// GET /api/v1/chat/:rideId/messages?partner_id=<userId>
 router.get('/:rideId/messages', verifyAuth, async (req, res) => {
   try {
     const { rideId } = req.params;
@@ -124,7 +123,6 @@ router.get('/:rideId/messages', verifyAuth, async (req, res) => {
   }
 });
 
-// POST /api/v1/chat/:rideId/messages
 router.post('/:rideId/messages', verifyAuth, async (req, res) => {
   try {
     const { rideId } = req.params;
@@ -191,7 +189,6 @@ router.post('/:rideId/messages', verifyAuth, async (req, res) => {
       });
     }
 
-    // Save the message before attempting live delivery.
     const { data: message, error: insertError } =
       await supabaseAdmin
         .from('messages')
@@ -206,8 +203,6 @@ router.post('/:rideId/messages', verifyAuth, async (req, res) => {
 
     if (insertError) throw insertError;
 
-    // Both users already join their own authenticated user rooms.
-    // This prevents other accepted riders from seeing this conversation.
     try {
       getIO()
         .to(`user_${senderId}`)
@@ -218,6 +213,28 @@ router.post('/:rideId/messages', verifyAuth, async (req, res) => {
         '[Chat] Message saved, but live delivery failed:',
         socketError.message
       );
+    }
+
+    try {
+      const { data: senderProfile } = await supabaseAdmin
+        .from('users')
+        .select('name')
+        .eq('id', senderId)
+        .maybeSingle();
+
+      const senderName = senderProfile?.name || 'Campus Peer';
+      const trimmed = content.trim();
+      const preview = trimmed.length > 80 ? `${trimmed.slice(0, 77)}...` : trimmed;
+
+      await createAndEmitNotification({
+        userId: receiverId,
+        type: 'general',
+        title: `New message from ${senderName}`,
+        body: preview,
+        relatedRideId: rideId
+      });
+    } catch (notifyErr) {
+      console.error('[Chat] Notification failed:', notifyErr.message);
     }
 
     return res.status(201).json({

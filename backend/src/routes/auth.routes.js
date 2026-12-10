@@ -1,12 +1,33 @@
 import express from 'express';
+import rateLimit from 'express-rate-limit';
 import { supabaseAdmin, createAuthClient } from '../config/supabase.js';
 
 const router = express.Router();
 
-/**
- * POST /api/v1/auth/signup
- * Institutional email domain validation -> Supabase Auth -> PostgreSQL users record
- */
+const recoveryLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 15,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    error: { code: 'RATE_LIMITED', message: 'Too many recovery attempts. Please wait a few minutes and try again.' }
+  }
+});
+
+function maskEmail(email) {
+  const [local = '', domain = 'gehu.ac.in'] = String(email || '').split('@');
+  if (local.length <= 2) return `${local[0] || '*'}***@${domain}`;
+  const visibleStart = local.slice(0, 2);
+  const visibleEnd = local.length > 4 ? local.slice(-1) : '';
+  return `${visibleStart}${'*'.repeat(Math.max(3, local.length - 3))}${visibleEnd}@${domain}`;
+}
+
+function lastTenDigits(phone) {
+  const digits = String(phone || '').replace(/\D/g, '');
+  return digits.length >= 10 ? digits.slice(-10) : digits;
+}
+
 router.post('/signup', async (req, res) => {
   try {
     const {
@@ -31,7 +52,6 @@ router.post('/signup', async (req, res) => {
       });
     }
 
-    // 1. Validate institutional email domain (e.g., gehu.ac.in)
     const emailParts = email.toLowerCase().trim().split('@');
     if (emailParts.length !== 2) {
       return res.status(400).json({
@@ -41,14 +61,12 @@ router.post('/signup', async (req, res) => {
     }
     const domain = emailParts[1];
 
-    // Check against universities table in Supabase
     let { data: university, error: uniError } = await supabaseAdmin
       .from('universities')
       .select('id, name, email_domain')
       .eq('email_domain', domain)
       .single();
 
-    // If query failed due to fetch error / bad env configuration
     if (uniError && uniError.message?.includes('fetch failed')) {
       return res.status(500).json({
         success: false,
@@ -59,7 +77,6 @@ router.post('/signup', async (req, res) => {
       });
     }
 
-    // Auto-seed GEHU if it's gehu.ac.in and seed was not run yet
     if (!university && domain === 'gehu.ac.in') {
       const { data: seededUni, error: seedError } = await supabaseAdmin
         .from('universities')
@@ -88,11 +105,10 @@ router.post('/signup', async (req, res) => {
       });
     }
 
-    // 2. Create user in Supabase Auth via Admin API
     const { data: authData, error: authError } = await supabaseAdmin.auth.admin.createUser({
       email: email.toLowerCase().trim(),
       password,
-      email_confirm: true, // auto-confirm for university pilot
+      email_confirm: true,
       user_metadata: { name, gender, student_id_number }
     });
 
@@ -105,7 +121,6 @@ router.post('/signup', async (req, res) => {
 
     const userId = authData.user.id;
 
-    // 3. Insert profile into PostgreSQL users table
     const { data: newUser, error: profileError } = await supabaseAdmin
       .from('users')
       .insert({
@@ -154,10 +169,6 @@ router.post('/signup', async (req, res) => {
   }
 });
 
-/**
- * POST /api/v1/auth/login
- * Standard credential authentication wrapper
- */
 router.post('/login', async (req, res) => {
   try {
     const { email, password } = req.body;
@@ -203,6 +214,128 @@ router.post('/login', async (req, res) => {
     return res.status(500).json({
       success: false,
       error: { code: 'SERVER_ERROR', message: 'Authentication service unavailable.' }
+    });
+  }
+});
+
+router.post('/forgot-password', recoveryLimiter, async (req, res) => {
+  try {
+    const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
+    const redirectTo = String(req.body?.redirect_to || process.env.CLIENT_URL || 'http://localhost:5173').trim();
+
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      return res.status(400).json({
+        success: false,
+        error: { code: 'INVALID_EMAIL', message: 'Please enter your @gehu.ac.in email address.' }
+      });
+    }
+
+    const domain = cleanEmail.split('@')[1];
+    if (domain !== 'gehu.ac.in') {
+      return res.status(400).json({
+        success: false,
+        error: { code: 'UNAUTHORIZED_DOMAIN', message: 'Only @gehu.ac.in institutional emails are supported.' }
+      });
+    }
+
+    const { error } = await createAuthClient().auth.resetPasswordForEmail(cleanEmail, {
+      redirectTo
+    });
+
+    if (error) {
+      console.warn('[Forgot Password] Supabase reset notice:', error.message);
+      const lowerMsg = error.message?.toLowerCase() || '';
+      if (error.status === 429 || lowerMsg.includes('rate limit') || lowerMsg.includes('only request this after')) {
+        return res.status(429).json({
+          success: false,
+          error: { code: 'EMAIL_RATE_LIMIT', message: error.message || 'Too many reset emails requested. Please wait a minute before trying again.' }
+        });
+      }
+      return res.status(502).json({
+        success: false,
+        error: { code: 'RESET_DELIVERY_ERROR', message: `Email reset could not be dispatched (${error.message}).` }
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        message: `If an account exists for ${cleanEmail}, a password reset link has been sent to your inbox.`
+      }
+    });
+  } catch (err) {
+    console.error('[Forgot Password] Error:', err);
+    return res.status(500).json({
+      success: false,
+      error: { code: 'SERVER_ERROR', message: 'Unable to initiate password reset.' }
+    });
+  }
+});
+
+router.post('/recover-email', recoveryLimiter, async (req, res) => {
+  try {
+    const studentId = String(req.body?.student_id_number || '').trim();
+    const phoneInput = lastTenDigits(req.body?.phone_number);
+    const sendReset = Boolean(req.body?.send_reset);
+    const redirectTo = String(req.body?.redirect_to || process.env.CLIENT_URL || 'http://localhost:5173').trim();
+
+    if (!studentId || phoneInput.length < 10) {
+      return res.status(400).json({
+        success: false,
+        error: {
+          code: 'VALIDATION_ERROR',
+          message: 'Please provide both your GEHU Student ID number and 10-digit registered phone number.'
+        }
+      });
+    }
+
+    const { data: candidates, error } = await supabaseAdmin
+      .from('users')
+      .select('id, name, email, student_id_number, phone_number')
+      .ilike('student_id_number', studentId)
+      .is('deleted_at', null)
+      .limit(5);
+
+    if (error) throw error;
+
+    const matched = (candidates || []).find(
+      (u) => lastTenDigits(u.phone_number) === phoneInput
+    );
+
+    if (!matched) {
+      return res.status(404).json({
+        success: false,
+        error: {
+          code: 'NOT_FOUND',
+          message: 'No student account matched that Student ID and phone number combination.'
+        }
+      });
+    }
+
+    let resetSent = false;
+    if (sendReset && matched.email) {
+      const { error: resetErr } = await createAuthClient().auth.resetPasswordForEmail(matched.email, {
+        redirectTo
+      });
+      if (!resetErr) resetSent = true;
+    }
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        masked_email: maskEmail(matched.email),
+        first_name: matched.name ? matched.name.split(' ')[0] : 'Student',
+        reset_sent: resetSent,
+        message: resetSent
+          ? `Found your account (${maskEmail(matched.email)}) and sent a password reset link.`
+          : `Found your registered account: ${maskEmail(matched.email)}`
+      }
+    });
+  } catch (err) {
+    console.error('[Recover Email] Error:', err);
+    return res.status(500).json({
+      success: false,
+      error: { code: 'SERVER_ERROR', message: 'Unable to look up account details.' }
     });
   }
 });

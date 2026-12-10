@@ -1,4 +1,3 @@
-
 import express from 'express';
 import { supabaseAdmin } from '../config/supabase.js';
 import { verifyAuth, requireVerified } from '../middleware/auth.js';
@@ -7,14 +6,12 @@ import { getIO } from '../config/socket.js';
 
 const router = express.Router();
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const NO_SHOW_PENALTY = 0.5; // rating points per no-show (floor of 1.0 is enforced in SQL)
-// GET /api/v1/requests/incoming
-// Fetch pending requests for rides posted by the logged-in driver.
+const NO_SHOW_PENALTY = 0.5;
+
 router.get('/incoming', verifyAuth, async (req, res) => {
   try {
     const driverId = req.user.id;
 
-    // 1. Find rides posted by this driver.
     const { data: rides, error: ridesError } = await supabaseAdmin
       .from('rides')
       .select('id, origin_address_text, departure_time, available_seats, price_per_seat, status')
@@ -32,7 +29,6 @@ router.get('/incoming', verifyAuth, async (req, res) => {
 
     const rideIds = rides.map(ride => ride.id);
 
-    // 2. Find pending requests for those rides.
     const { data: requests, error: requestsError } = await supabaseAdmin
       .from('ride_requests')
       .select('*')
@@ -50,7 +46,6 @@ router.get('/incoming', verifyAuth, async (req, res) => {
       });
     }
 
-    // 3. Fetch rider profiles.
     const riderIds = [...new Set(requests.map(request => request.rider_id))];
 
     const { data: riders, error: ridersError } = await supabaseAdmin
@@ -60,7 +55,6 @@ router.get('/incoming', verifyAuth, async (req, res) => {
 
     if (ridersError) throw ridersError;
 
-    // 4. Combine request, ride and rider details.
     const enrichedRequests = requests.map(request => ({
       ...request,
       ride: rides.find(ride => ride.id === request.ride_id),
@@ -84,8 +78,6 @@ router.get('/incoming', verifyAuth, async (req, res) => {
   }
 });
 
-// GET /api/v1/requests/mine
-// Rider's own requests, enriched with ride + driver info (used to open chat).
 router.get('/mine', verifyAuth, async (req, res) => {
   try {
     const riderId = req.user.id;
@@ -136,8 +128,6 @@ router.get('/mine', verifyAuth, async (req, res) => {
   }
 });
 
-// POST /api/v1/requests
-// Create a ride request and notify the driver.
 router.post('/', verifyAuth, requireVerified, async (req, res) => {
   try {
     const riderId = req.user.id;
@@ -150,7 +140,6 @@ router.post('/', verifyAuth, requireVerified, async (req, res) => {
       });
     }
 
-    // 1. Fetch the ride.
     const { data: ride, error: rideError } = await supabaseAdmin
       .from('rides')
       .select('id, driver_id, status, departure_time, available_seats')
@@ -167,7 +156,6 @@ router.post('/', verifyAuth, requireVerified, async (req, res) => {
       });
     }
 
-    // 2. Check whether the ride can receive requests.
     if (ride.status !== 'posted') {
       return res.status(400).json({
         success: false,
@@ -196,8 +184,6 @@ router.post('/', verifyAuth, requireVerified, async (req, res) => {
       });
     }
 
-    // 3. Create the request through the database RPC.
-    // The RPC enforces the maximum of 5 active requests per rider.
     const { data: newRequest, error: insertError } =
       await supabaseAdmin.rpc('create_ride_request', {
         p_ride_id: ride_id,
@@ -240,7 +226,6 @@ router.post('/', verifyAuth, requireVerified, async (req, res) => {
       ? newRequest[0]
       : newRequest;
 
-    // 5. Get the rider's name.
     const { data: riderProfile, error: profileError } =
       await supabaseAdmin
         .from('users')
@@ -249,7 +234,7 @@ router.post('/', verifyAuth, requireVerified, async (req, res) => {
         .maybeSingle();
 
     if (profileError) {
-      // Remove the request if notification preparation fails.
+
       await supabaseAdmin
         .from('ride_requests')
         .delete()
@@ -260,8 +245,6 @@ router.post('/', verifyAuth, requireVerified, async (req, res) => {
 
     const riderName = riderProfile?.name || 'A student';
 
-    // 6. Create a notification for the driver changed to
-    // 6. Save the notification, then emit it to the driver's socket room.
     try {
       await createAndEmitNotification({
         userId: ride.driver_id,
@@ -271,7 +254,7 @@ router.post('/', verifyAuth, requireVerified, async (req, res) => {
         relatedRideId: ride_id
       });
     } catch (notificationError) {
-      // Avoid leaving a request without its corresponding notification.
+
       await supabaseAdmin
         .from('ride_requests')
         .delete()
@@ -280,7 +263,6 @@ router.post('/', verifyAuth, requireVerified, async (req, res) => {
       throw notificationError;
     }
 
-    // 7. Return success.
     return res.status(201).json({
       success: true,
       message: 'Ride request submitted successfully.',
@@ -299,13 +281,18 @@ router.post('/', verifyAuth, requireVerified, async (req, res) => {
   }
 });
 
-// PATCH /api/v1/requests/:id/respond
-// Allow the ride's driver to accept or decline a pending request.
 router.patch('/:id/respond', verifyAuth, async (req, res) => {
   try {
     const driverId = req.user.id;
     const requestId = req.params.id;
     const { decision } = req.body;
+
+    if (!UUID_RE.test(requestId)) {
+      return res.status(400).json({
+        success: false,
+        error: { message: 'Invalid request id.' }
+      });
+    }
 
     if (!['accepted', 'declined'].includes(decision)) {
       return res.status(400).json({
@@ -314,6 +301,24 @@ router.patch('/:id/respond', verifyAuth, async (req, res) => {
           message: "Invalid decision. Use 'accepted' or 'declined'."
         }
       });
+    }
+
+    const { data: targetReq } = await supabaseAdmin
+      .from('ride_requests')
+      .select('id, ride_id, rider_id, status')
+      .eq('id', requestId)
+      .maybeSingle();
+
+    let competingPending = [];
+    if (decision === 'accepted' && targetReq?.rider_id) {
+      const { data: others } = await supabaseAdmin
+        .from('ride_requests')
+        .select('id, ride_id')
+        .eq('rider_id', targetReq.rider_id)
+        .eq('status', 'pending')
+        .neq('id', requestId)
+        .is('deleted_at', null);
+      competingPending = others || [];
     }
 
     const { data, error } = await supabaseAdmin.rpc(
@@ -344,6 +349,70 @@ router.patch('/:id/respond', verifyAuth, async (req, res) => {
       });
     }
 
+    if (targetReq?.rider_id) {
+      try {
+        const expectedType = decision === 'accepted' ? 'request_accepted' : 'request_declined';
+        const { data: rpcNotif } = await supabaseAdmin
+          .from('notifications')
+          .select('*')
+          .eq('user_id', targetReq.rider_id)
+          .eq('related_ride_id', targetReq.ride_id)
+          .eq('type', expectedType)
+          .order('created_at', { ascending: false })
+          .limit(1)
+          .maybeSingle();
+
+        const io = getIO();
+        if (rpcNotif) {
+          io.to(`user_${targetReq.rider_id}`).emit('new_notification', rpcNotif);
+        } else {
+          await createAndEmitNotification({
+            userId: targetReq.rider_id,
+            type: expectedType,
+            title: decision === 'accepted' ? 'Ride request accepted' : 'Ride request declined',
+            body: decision === 'accepted'
+              ? 'Your ride request has been accepted by the driver.'
+              : 'Your ride request was declined by the driver.',
+            relatedRideId: targetReq.ride_id
+          });
+        }
+
+        io.to(`user_${targetReq.rider_id}`).emit('request_responded', {
+          requestId,
+          rideId: targetReq.ride_id,
+          status: decision
+        });
+
+        if (decision === 'accepted' && competingPending.length > 0) {
+          const otherRideIds = [...new Set(competingPending.map((o) => o.ride_id))];
+          const { data: otherRides } = await supabaseAdmin
+            .from('rides')
+            .select('id, driver_id')
+            .in('id', otherRideIds);
+
+          const driverByRide = Object.fromEntries((otherRides || []).map((r) => [r.id, r.driver_id]));
+          for (const other of competingPending) {
+            const otherDriverId = driverByRide[other.ride_id];
+            if (!otherDriverId || otherDriverId === driverId) continue;
+
+            io.to(`user_${otherDriverId}`).emit('request_auto_cancelled', {
+              requestId: other.id,
+              rideId: other.ride_id
+            });
+            await createAndEmitNotification({
+              userId: otherDriverId,
+              type: 'general',
+              title: 'Ride request withdrawn',
+              body: 'A rider accepted another ride, so their pending request to your ride was cancelled.',
+              relatedRideId: other.ride_id
+            });
+          }
+        }
+      } catch (notifyErr) {
+        console.error('[Respond Notification] Failed:', notifyErr.message);
+      }
+    }
+
     return res.status(200).json({
       success: true,
       message: `Ride request ${decision} successfully.`,
@@ -362,8 +431,6 @@ router.patch('/:id/respond', verifyAuth, async (req, res) => {
   }
 });
 
-// GET /api/v1/requests/pickups?ride_id=<uuid>
-// Driver's pickup list for a ride: accepted riders and already-flagged no-shows.
 router.get('/pickups', verifyAuth, async (req, res) => {
   try {
     const driverId = req.user.id;
@@ -431,7 +498,7 @@ router.get('/pickups', verifyAuth, async (req, res) => {
           status: rq.status,
           arrived_at: rq.arrived_at
         })),
-        // lets the client correct for a wrong phone clock when showing "waited N min"
+
         server_time: new Date().toISOString()
       }
     });
@@ -444,8 +511,6 @@ router.get('/pickups', verifyAuth, async (req, res) => {
   }
 });
 
-// PATCH /api/v1/requests/:id/arrived
-// Driver reports arriving at this rider's pickup point. Idempotent.
 router.patch('/:id/arrived', verifyAuth, async (req, res) => {
   try {
     const driverId = req.user.id;
@@ -502,7 +567,6 @@ router.patch('/:id/arrived', verifyAuth, async (req, res) => {
       });
     }
 
-    // Already marked: succeed without resetting the wait timer or re-notifying
     if (request.arrived_at) {
       return res.status(200).json({
         success: true,
@@ -528,7 +592,6 @@ router.patch('/:id/arrived', verifyAuth, async (req, res) => {
       });
     }
 
-    // Notification failure must never undo the arrival
     try {
       await createAndEmitNotification({
         userId: request.rider_id,
@@ -559,8 +622,6 @@ router.patch('/:id/arrived', verifyAuth, async (req, res) => {
   }
 });
 
-// PATCH /api/v1/requests/:id/no-show
-// Driver flags a rider who did not show up at the pickup point.
 router.patch('/:id/no-show', verifyAuth, async (req, res) => {
   try {
     const driverId = req.user.id;
@@ -600,7 +661,6 @@ router.patch('/:id/no-show', verifyAuth, async (req, res) => {
     const rideId = result.ride_id;
     const riderId = result.rider_id;
 
-    // Tell the rider, then cut them off from the live GPS room
     try {
       const io = getIO();
       io.to(`user_${riderId}`).emit('no_show_flagged', { rideId, requestId });
@@ -621,7 +681,6 @@ router.patch('/:id/no-show', verifyAuth, async (req, res) => {
       console.error('[NoShow] Notification failed:', notifyError.message);
     }
 
-    // The driver gets confirmation only, not the rider's new score
     return res.status(200).json({
       success: true,
       data: {

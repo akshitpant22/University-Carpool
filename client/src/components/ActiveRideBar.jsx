@@ -2,88 +2,97 @@ import React, { useState } from 'react';
 import { api } from '../services/api';
 import useDriverLocationSharing from '../hooks/useDriverLocationSharing';
 import PickupsModal from './PickupsModal';
-import { Navigation, CheckCircle2, Users } from 'lucide-react';
 
-const STATUS_TEXT = {
-  waiting: 'Getting GPS signal...',
-  sharing: 'Sharing live location with your riders',
-  offline: 'Connection lost. Riders are NOT receiving your location. Reconnecting...',
-  denied: 'Location permission blocked. Enable it in browser settings.',
-  unsupported: 'This device does not support GPS sharing.',
-  error: 'GPS signal weak, retrying...'
+const STATUS_BADGE = {
+  waiting:     { label: 'Getting GPS...', dot: 'bg-warning', cls: 'bg-warning-container text-on-warning-container' },
+  sharing:     { label: 'Sharing GPS',    dot: 'bg-success', cls: 'bg-success-container text-on-success-container' },
+  offline:     { label: 'Reconnecting GPS', dot: 'bg-warning', cls: 'bg-warning-container text-on-warning-container' },
+  denied:      { label: 'GPS Blocked',    dot: 'bg-error',   cls: 'bg-error-container text-on-error-container' },
+  unsupported: { label: 'No GPS Support', dot: 'bg-error',   cls: 'bg-error-container text-on-error-container' },
+  error:       { label: 'GPS Weak',       dot: 'bg-warning', cls: 'bg-warning-container text-on-warning-container' }
 };
 
-export default function ActiveRideBar({ rideId, onCompleted }) {
+export default function ActiveRideBar({ activeRide, onCompleted, onToast }) {
+  const rideId = activeRide?.id || null;
   const { status } = useDriverLocationSharing(rideId);
   const [completing, setCompleting] = useState(false);
-  const [error, setError] = useState('');
-  const [pickupsOpen, setPickupsOpen] = useState(false); // keep all hooks above the early return
+  const [confirmComplete, setConfirmComplete] = useState(false);
+  const [pickupsOpen, setPickupsOpen] = useState(false);
 
   if (!rideId) return null;
 
+  const badge = STATUS_BADGE[status] || STATUS_BADGE.waiting;
+  const riderCount = (activeRide?.accepted_riders || []).length;
+
   const handleComplete = async () => {
-    if (!window.confirm('Mark this ride as completed? Live location sharing will stop.')) return;
     setCompleting(true);
-    setError('');
     try {
       await api.patch(`/rides/${rideId}/complete`);
+      setConfirmComplete(false);
       setPickupsOpen(false);
-      onCompleted();
+      onToast && onToast('Ride Completed', 'Passengers can now settle via UPI & submit ratings.');
+      onCompleted && onCompleted(rideId);
     } catch (err) {
-      setError(err.message || 'Failed to complete ride.');
+      onToast && onToast('Completion Failed', err.message || 'Failed to complete ride.', 'error');
     } finally {
       setCompleting(false);
     }
   };
 
-  const healthy = status === 'sharing';
-
   return (
     <>
-      <div style={{
-        position: 'fixed', left: 0, right: 0, bottom: 0, zIndex: 900,
-        background: '#0f172a', color: '#fff', padding: '12px 16px',
-        display: 'flex', alignItems: 'center', justifyContent: 'space-between',
-        gap: '12px', flexWrap: 'wrap', boxShadow: '0 -4px 12px rgba(0,0,0,0.25)'
-      }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 }}>
-          <span style={{
-            width: '10px', height: '10px', borderRadius: '50%', flexShrink: 0,
-            background: healthy ? '#22c55e' : '#f59e0b'
-          }} />
-          <div>
-            <div style={{ fontWeight: 800, fontSize: '0.9rem', display: 'flex', alignItems: 'center', gap: '6px' }}>
-              <Navigation size={15} /> Ride in progress
-            </div>
-            <div style={{ fontSize: '0.75rem', color: '#94a3b8' }}>
-              {error || STATUS_TEXT[status] || ''}
-            </div>
-          </div>
+      <div className="fixed bottom-16 lg:bottom-0 inset-x-0 lg:left-60 z-20 bg-surface border-t border-outline shadow-lg px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3 min-w-0">
+          <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full font-label text-label-md shrink-0 ${badge.cls}`}>
+            <span className={`w-2 h-2 rounded-full ${badge.dot}`} aria-hidden="true" />
+            <span>{badge.label}</span>
+          </span>
+          <p className="font-label text-label-md text-on-surface truncate hidden sm:block">
+            {activeRide.origin_address_text || 'Active Ride'} • {riderCount} rider{riderCount === 1 ? '' : 's'}
+          </p>
         </div>
 
-        <div style={{ display: 'flex', gap: '8px' }}>
+        <div className="flex items-center gap-2 shrink-0">
           <button
+            type="button"
             onClick={() => setPickupsOpen(true)}
-            style={{
-              padding: '12px 18px', borderRadius: '10px', background: '#1e293b', color: '#fff',
-              border: '1px solid #334155', fontWeight: 700, fontSize: '0.9rem',
-              display: 'flex', alignItems: 'center', gap: '8px'
-            }}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-surface border border-outline text-on-surface hover:bg-surface-subtle font-label text-label-lg"
           >
-            <Users size={17} /> Pickups
+            <span className="material-symbols-outlined text-[18px]" aria-hidden="true">checklist</span>
+            <span>Pickups</span>
           </button>
 
-          <button
-            onClick={handleComplete}
-            disabled={completing}
-            style={{
-              padding: '12px 22px', borderRadius: '10px', background: '#16a34a', color: '#fff',
-              fontWeight: 800, fontSize: '0.95rem', display: 'flex', alignItems: 'center', gap: '8px',
-              opacity: completing ? 0.6 : 1
-            }}
-          >
-            <CheckCircle2 size={18} /> {completing ? 'Completing...' : 'Complete Ride'}
-          </button>
+          {confirmComplete ? (
+            <div className="inline-flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={handleComplete}
+                disabled={completing}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-success text-on-success hover:bg-primary-hover font-label text-label-lg disabled:opacity-60"
+              >
+                <span className="material-symbols-outlined text-[18px]" aria-hidden="true">check_circle</span>
+                <span>{completing ? 'Completing...' : 'Confirm Complete'}</span>
+              </button>
+              <button
+                type="button"
+                disabled={completing}
+                onClick={() => setConfirmComplete(false)}
+                className="px-3 py-2 rounded-md bg-surface border border-outline text-on-surface font-label text-label-md"
+              >
+                Cancel
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setConfirmComplete(true)}
+              disabled={completing}
+              className="inline-flex items-center gap-1.5 px-5 py-2 rounded-md bg-success text-on-success hover:bg-primary-hover font-label text-label-lg disabled:opacity-60"
+            >
+              <span className="material-symbols-outlined text-[18px]" aria-hidden="true">check_circle</span>
+              <span>Complete Ride</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -91,6 +100,7 @@ export default function ActiveRideBar({ rideId, onCompleted }) {
         isOpen={pickupsOpen}
         onClose={() => setPickupsOpen(false)}
         rideId={rideId}
+        onToast={onToast}
       />
     </>
   );

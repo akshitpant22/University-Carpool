@@ -9,8 +9,8 @@ export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
   const [profile, setProfile] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [passwordRecoveryMode, setPasswordRecoveryMode] = useState(false);
 
-  // Load user profile from backend
   const fetchProfile = async () => {
     try {
       const res = await api.get('/users/me');
@@ -23,7 +23,7 @@ export function AuthProvider({ children }) {
   };
 
   useEffect(() => {
-    // 1. Initial session check
+
     supabase.auth.getSession().then(({ data: { session } }) => {
       setSession(session);
       setUser(session?.user || null);
@@ -33,14 +33,17 @@ export function AuthProvider({ children }) {
       setLoading(false);
     });
 
-    // 2. Auth listener
-    const { data: { subscription } } = supabase.auth.onAuthStateChange(async (_event, session) => {
+    const { data: { subscription } } = supabase.auth.onAuthStateChange(async (event, session) => {
+      if (event === 'PASSWORD_RECOVERY') {
+        setPasswordRecoveryMode(true);
+      }
       setSession(session);
       setUser(session?.user || null);
       if (session?.user) {
         await fetchProfile();
       } else {
         setProfile(null);
+        setPasswordRecoveryMode(false);
       }
       setLoading(false);
     });
@@ -50,11 +53,10 @@ export function AuthProvider({ children }) {
     };
   }, []);
 
-  // Signup method via Backend API
   const signup = async (formData) => {
     const res = await api.post('/auth/signup', formData);
     if (res.success) {
-      // Auto login with credentials after creation
+
       const { data, error } = await supabase.auth.signInWithPassword({
         email: formData.email,
         password: formData.password
@@ -65,7 +67,6 @@ export function AuthProvider({ children }) {
     throw new Error(res.error?.message || 'Signup failed');
   };
 
-  // Login method via Supabase Auth
   const login = async (email, password) => {
     const { data, error } = await supabase.auth.signInWithPassword({
       email,
@@ -76,15 +77,20 @@ export function AuthProvider({ children }) {
     return data;
   };
 
-  // Logout method
   const logout = async () => {
     await supabase.auth.signOut();
     setSession(null);
     setUser(null);
     setProfile(null);
+    setPasswordRecoveryMode(false);
   };
 
-  // Upload student ID card directly to Supabase storage (with backend fallback)
+  const updatePassword = async (newPassword) => {
+    const { error } = await supabase.auth.updateUser({ password: newPassword });
+    if (error) throw error;
+    setPasswordRecoveryMode(false);
+  };
+
   const uploadIdCard = async (file) => {
     if (!user) throw new Error('Must be logged in to upload ID card.');
 
@@ -92,12 +98,11 @@ export function AuthProvider({ children }) {
     const filePath = `${user.id}/student_id_${Date.now()}.${fileExt}`;
 
     try {
-      // 1. Try direct upload to 'id_cards'
+
       let uploadResult = await supabase.storage
         .from('id_cards')
         .upload(filePath, file, { upsert: true });
 
-      // If 'id_cards' not found, try 'id-cards'
       if (uploadResult.error && uploadResult.error.message?.includes('Bucket not found')) {
         uploadResult = await supabase.storage
           .from('id-cards')
@@ -108,14 +113,12 @@ export function AuthProvider({ children }) {
         throw uploadResult.error;
       }
 
-      // Save reference in backend
       const res = await api.post('/users/me/id-card', { storage_path: filePath });
       await fetchProfile();
       return res;
     } catch (clientUploadErr) {
       console.warn('[uploadIdCard] Direct storage upload failed, using secure backend fallback:', clientUploadErr.message);
 
-      // 2. Fallback: Convert file to base64 and upload via backend admin client
       const toBase64 = (f) => new Promise((resolve, reject) => {
         const reader = new FileReader();
         reader.readAsDataURL(f);
@@ -139,9 +142,12 @@ export function AuthProvider({ children }) {
     user,
     profile,
     loading,
+    passwordRecoveryMode,
     signup,
     login,
     logout,
+    updatePassword,
+    clearPasswordRecovery: () => setPasswordRecoveryMode(false),
     uploadIdCard,
     refreshProfile: fetchProfile
   };

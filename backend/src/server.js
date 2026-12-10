@@ -6,7 +6,6 @@ import helmet from 'helmet';
 import { supabaseAdmin } from './config/supabase.js';
 import dotenv from 'dotenv';
 
-// Import Routes
 import authRoutes from './routes/auth.routes.js';
 import userRoutes from './routes/user.routes.js';
 import vehicleRoutes from './routes/vehicle.routes.js';
@@ -14,6 +13,9 @@ import rideRoutes from './routes/ride.routes.js';
 import requestRoutes from './routes/request.routes.js';
 import notificationRoutes from './routes/notification.routes.js';
 import chatRoutes from './routes/chat.routes.js';
+import locationRoutes from './routes/location.routes.js';
+import ratingRoutes from './routes/rating.routes.js';
+import adminRoutes from './routes/admin.routes.js';
 import { restoreRide, getActiveRide, isRideStopped } from './services/liveRide.service.js';
 dotenv.config();
 
@@ -23,7 +25,6 @@ const server = http.createServer(app);
 const PORT = process.env.PORT || 5000;
 const CLIENT_URL = process.env.CLIENT_URL || 'http://localhost:5173';
 
-// Security & Parsing Middleware
 app.use(helmet());
 app.use(cors({
   origin: CLIENT_URL,
@@ -32,7 +33,6 @@ app.use(cors({
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
-// Socket.IO Setup
 const io = initializeSocket(server, {
   cors: {
     origin: CLIENT_URL,
@@ -40,7 +40,6 @@ const io = initializeSocket(server, {
   }
 });
 
-// Authenticate every Socket.IO connection using the Supabase access token.
 io.use(async (socket, next) => {
   try {
     const token = socket.handshake.auth?.token;
@@ -69,7 +68,6 @@ io.use(async (socket, next) => {
       return next(new Error('User profile not found.'));
     }
 
-    // Identity comes from the verified token, never from client-supplied IDs.
     socket.data.userId = user.id;
     next();
   } catch (error) {
@@ -81,12 +79,10 @@ io.use(async (socket, next) => {
 io.on('connection', (socket) => {
   const userId = socket.data.userId;
 
-  // Every authenticated user automatically joins their own notification room.
   socket.join(`user_${userId}`);
 
   console.log(`[Socket.IO] Authenticated user joined: ${userId}`);
 
-  // Only the driver or an accepted rider can join a ride room.
   socket.on('join_ride_room', async (rideId) => {
     try {
       if (typeof rideId !== 'string') return;
@@ -150,7 +146,6 @@ io.on('connection', (socket) => {
     }
   });
 
-    // Driver streams GPS. Relayed to ride_<id> only; never written to the DB.
   socket.on('driver_location', async (payload) => {
     try {
       const { rideId, lat, lng, accuracy, speed, heading } = payload || {};
@@ -165,9 +160,8 @@ io.on('connection', (socket) => {
 
       let live = getActiveRide(rideId);
 
-      // Not in memory (e.g. server restarted mid-ride): verify once from the DB.
       if (!live) {
-        // Completed/cancelled while we were running: drop without a DB hit
+
         if (isRideStopped(rideId)) return;
 
         const { data: ride } = await supabaseAdmin
@@ -179,15 +173,12 @@ io.on('connection', (socket) => {
 
         if (!ride || ride.status !== 'departed' || ride.driver_id !== userId) return;
 
-        // Re-checked after the await: completion may have happened during the query
         if (!restoreRide(rideId, userId)) return;
         live = getActiveRide(rideId);
       }
 
-      // Only the ride's driver may broadcast
       if (!live || live.driverId !== userId) return;
 
-      // Server-side throttle
       const now = Date.now();
       if (now - live.lastEmitAt < 1500) return;
       live.lastEmitAt = now;
@@ -214,7 +205,6 @@ io.on('connection', (socket) => {
   });
 });
 
-// API Routes
 app.use('/api/v1/auth', authRoutes);
 app.use('/api/v1/users', userRoutes);
 app.use('/api/v1/vehicles', vehicleRoutes);
@@ -222,8 +212,10 @@ app.use('/api/v1/rides', rideRoutes);
 app.use('/api/v1/requests', requestRoutes);
 app.use('/api/v1/notifications', notificationRoutes);
 app.use('/api/v1/chat', chatRoutes);
+app.use('/api/v1/locations', locationRoutes);
+app.use('/api/v1/ratings', ratingRoutes);
+app.use('/api/v1/admin', adminRoutes);
 
-// System Health Check
 app.get('/api/v1/health', (req, res) => {
   res.status(200).json({
     success: true,
@@ -235,7 +227,6 @@ app.get('/api/v1/health', (req, res) => {
   });
 });
 
-// 404 Handler
 app.use((req, res) => {
   res.status(404).json({
     success: false,
@@ -243,7 +234,6 @@ app.use((req, res) => {
   });
 });
 
-// Global Error Handler
 app.use((err, req, res, next) => {
   console.error('[Unhandled Error]:', err);
   res.status(500).json({

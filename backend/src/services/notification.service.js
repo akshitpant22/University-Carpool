@@ -1,10 +1,6 @@
 import { supabaseAdmin } from '../config/supabase.js';
 import { getIO } from '../config/socket.js';
 
-/**
- * Persist the notification first, then emit it to the user's private room.
- * A notification remains available in the database even if the user is offline.
- */
 export async function createAndEmitNotification({
   userId,
   type = 'general',
@@ -29,7 +25,6 @@ export async function createAndEmitNotification({
     throw error;
   }
 
-  // Database write has succeeded. Now notify the connected user, if online.
   try {
     getIO().to(`user_${userId}`).emit('new_notification', notification);
   } catch (socketError) {
