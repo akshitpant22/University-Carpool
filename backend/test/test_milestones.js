@@ -1,15 +1,3 @@
-/**
- * Campus Carpool Matching Platform - Automated Test Suite
- * Validates Milestones 1, 2, and 3:
- * - Vehicle Registration, Seat Derivation & Deletion Guard
- * - Ride Posting, DL Check & PostGIS Point Insertion
- * - PostGIS Detour Proximity & Geodesic Distance
- * - Mutual Gender-Preference Filtering (All 4 Combinations)
- * - ML Semantic Address Similarity & Timeout Fallback
- * - 50/50 Weighted Score-Level Fusion Ranking
- * - End-to-End Matching Pipeline
- */
-
 import { supabaseAdmin } from '../src/config/supabase.js';
 import {
   parseCoordinates,
@@ -32,6 +20,8 @@ import {
   getActiveRide
 } from '../src/services/liveRide.service.js';
 import { createAndEmitNotification } from '../src/services/notification.service.js';
+import { searchPlaces } from '../src/services/location.service.js';
+import { calculateCompositeRating } from '../src/services/rating.service.js';
 
 let passedTests = 0;
 let failedTests = 0;
@@ -46,9 +36,6 @@ function assert(condition, testName, details = '') {
   }
 }
 
-// ============================================================================
-// Milestone 4 & 5 test helpers
-// ============================================================================
 const API_BASE = process.env.API_BASE_URL || 'http://localhost:5000/api/v1';
 const SOCKET_URL = API_BASE.replace(/\/api\/v1\/?$/, '');
 const RUN_TAG = `t${Date.now()}`;
@@ -56,7 +43,7 @@ const TEST_PASSWORD = 'Test@12345';
 
 const created = { users: [], authUsers: [], vehicles: [], rides: [] };
 const openSockets = [];
-const vehicleCache = new Map(); // driverId -> vehicleId
+const vehicleCache = new Map();
 let cachedUniversityId = null;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -98,7 +85,6 @@ async function getUniversityId() {
   return inserted.id;
 }
 
-// withAuth=true also creates a real Supabase Auth user (needed for HTTP/socket tests)
 async function createTestUser(label, { gender = 'male', withAuth = false } = {}) {
   const email = `${RUN_TAG}_${label}@gehu.ac.in`;
   let id = randomUUID();
@@ -202,7 +188,6 @@ async function getUserRow(id) {
   return data;
 }
 
-// Creates a pending request and accepts it. Returns the request id.
 async function makeAcceptedRequest(rideId, riderId, driverId) {
   const { data, error } = await requestRide(rideId, riderId);
   if (error) throw error;
@@ -243,7 +228,6 @@ async function cleanupFixtures() {
   }
 }
 
-// ---- HTTP / Socket helpers (Suite 13) ----
 async function http(method, path, token, body) {
   const headers = {};
   if (body !== undefined) headers['Content-Type'] = 'application/json';
@@ -254,7 +238,7 @@ async function http(method, path, token, body) {
     body: body !== undefined ? JSON.stringify(body) : undefined
   });
   let json = null;
-  try { json = await res.json(); } catch { /* non-JSON body */ }
+  try { json = await res.json(); } catch {  }
   return { status: res.status, json };
 }
 
@@ -269,16 +253,13 @@ async function runTestSuite() {
   console.log('   Validating Milestones 1, 2, and 3 Features         ');
   console.log('======================================================\n');
 
-  // --------------------------------------------------------------------------
-  // SUITE 1: Vehicle Seat Derivation & Input Validation
-  // --------------------------------------------------------------------------
   console.log('\x1b[36m[SUITE 1] Vehicle Seat Derivation & Input Rules\x1b[0m');
 
   function deriveSeats(vehicleType, customSeats) {
     if (vehicleType === 'car') {
       return customSeats ? Math.max(1, Math.min(8, parseInt(customSeats, 10))) : 4;
     }
-    return 1; // Bike / Scooty always 1 passenger seat in carpool
+    return 1;
   }
 
   assert(deriveSeats('bike') === 1, 'Bike derives exactly 1 passenger seat');
@@ -288,25 +269,19 @@ async function runTestSuite() {
   assert(deriveSeats('car', 10) === 8, 'Car caps seat capacity at 8 seats maximum');
   assert(deriveSeats('car', -1) === 1, 'Car enforces minimum 1 seat');
 
-  // --------------------------------------------------------------------------
-  // SUITE 2: PostGIS Coordinates, WKB Parser & Geodesic Distance
-  // --------------------------------------------------------------------------
   console.log('\n\x1b[36m[SUITE 2] PostGIS Spatial Distance & WKB Parsing\x1b[0m');
 
-  // Known Coordinates
   const CLOCK_TOWER = { lat: 30.3165, lng: 78.0322 };
   const GEHU_CAMPUS = { lat: 30.2704, lng: 77.9944 };
   const PREM_NAGAR = { lat: 30.3340, lng: 77.9620 };
   const RISHIKESH = { lat: 30.0869, lng: 78.2676 };
 
-  // WKT Point Parsing
   const parsedWkt = parseCoordinates('POINT(78.0322 30.3165)');
   assert(
     parsedWkt && Math.abs(parsedWkt.lat - 30.3165) < 0.001 && Math.abs(parsedWkt.lng - 78.0322) < 0.001,
     'Parses WKT string POINT(lng lat) correctly'
   );
 
-  // PostGIS EWKB Hex Parsing (Little Endian, SRID 4326)
   const testWkbHex = '0101000020E610000099BB96900F8253401B2FDD2406513E40';
   const parsedWkb = parseCoordinates(testWkbHex);
   assert(
@@ -314,7 +289,6 @@ async function runTestSuite() {
     'Parses PostGIS EWKB Hex point accurately into latitude & longitude'
   );
 
-  // Haversine Distance (Dehradun Landmarks)
   const distClockTowerToCampus = haversineDistanceMeters(
     CLOCK_TOWER.lat, CLOCK_TOWER.lng,
     GEHU_CAMPUS.lat, GEHU_CAMPUS.lng
@@ -342,7 +316,6 @@ async function runTestSuite() {
     `Rishikesh is outside the Dehradun local detour range (>30km: ${distRishikeshToCampus}m)`
   );
 
-  // Route Corridor Segment Detour: Driver traveling from Prem Nagar to GEHU Campus
   const corridorStart = distanceToSegmentMeters(
     PREM_NAGAR.lat, PREM_NAGAR.lng,
     PREM_NAGAR.lat, PREM_NAGAR.lng,
@@ -350,7 +323,6 @@ async function runTestSuite() {
   );
   assert(corridorStart === 0, 'Detour at exact corridor origin is 0 meters');
 
-  // Intermediate corridor pickup (Majra: lat 30.2850, lng 77.9900)
   const corridorIntermediate = distanceToSegmentMeters(
     30.2850, 77.9900,
     PREM_NAGAR.lat, PREM_NAGAR.lng,
@@ -371,19 +343,13 @@ async function runTestSuite() {
     `Off-corridor location in Rishikesh has massive detour (${corridorFar}m > 30km)`
   );
 
-
-  // --------------------------------------------------------------------------
-  // SUITE 3: Mutual / Bidirectional Gender Preference Matrix
-  // --------------------------------------------------------------------------
   console.log('\n\x1b[36m[SUITE 3] Mutual Gender Preference Compatibility Matrix\x1b[0m');
 
-  // Case 1: none x none -> Pass
   assert(
     isGenderCompatible('no_preference', 'no_preference', 'female', 'male') === true,
     'Case 1: Both "no_preference" -> Pass regardless of gender'
   );
 
-  // Case 2: rider: same x driver: none
   assert(
     isGenderCompatible('same_gender_only', 'no_preference', 'female', 'female') === true,
     'Case 2a: Rider "same_gender_only" matches female driver -> Pass'
@@ -393,7 +359,6 @@ async function runTestSuite() {
     'Case 2b: Rider "same_gender_only" excludes male driver -> Blocked'
   );
 
-  // Case 3: rider: none x driver: same
   assert(
     isGenderCompatible('no_preference', 'same_gender_only', 'female', 'female') === true,
     'Case 3a: Driver "same_gender_only" matches female rider -> Pass'
@@ -403,7 +368,6 @@ async function runTestSuite() {
     'Case 3b: Driver "same_gender_only" excludes male rider -> Blocked'
   );
 
-  // Case 4: rider: same x driver: same
   assert(
     isGenderCompatible('same_gender_only', 'same_gender_only', 'male', 'male') === true,
     'Case 4a: Both "same_gender_only" and both male -> Pass'
@@ -413,9 +377,6 @@ async function runTestSuite() {
     'Case 4b: Both "same_gender_only" but opposite genders -> Blocked'
   );
 
-  // --------------------------------------------------------------------------
-  // SUITE 4: ML Semantic Address Similarity & Fallback
-  // --------------------------------------------------------------------------
   console.log('\n\x1b[36m[SUITE 4] ML Semantic Similarity & Fallback Engine\x1b[0m');
 
   const simHigh = computeLocalStringSimilarity('Clock Tower, Dehradun', 'Clock Tower Chowk, Rajpur Rd');
@@ -424,7 +385,6 @@ async function runTestSuite() {
   const simDifferent = computeLocalStringSimilarity('Clock Tower', 'ISBT Bypass Road');
   assert(simDifferent < 0.4, `Different areas ("Clock Tower" vs "ISBT") yield low similarity: ${simDifferent}`);
 
-  // Test batched caller with graceful fallback (does not throw even if ML server is not up)
   const batchScores = await computeSemanticSimilarities('ISBT Dehradun', [
     'ISBT Bus Stand, Haridwar Bypass',
     'Prem Nagar Market, Dehradun'
@@ -432,35 +392,24 @@ async function runTestSuite() {
   assert(Array.isArray(batchScores) && batchScores.length === 2, 'Batched similarity returns valid array of scores');
   assert(batchScores[0] > batchScores[1], `Nearer semantic address scores higher (${batchScores[0]} vs ${batchScores[1]})`);
 
-  // --------------------------------------------------------------------------
-  // SUITE 5: 50/50 Weighted Score-Level Fusion Ranking
-  // --------------------------------------------------------------------------
   console.log('\n\x1b[36m[SUITE 5] 50/50 Weighted Score-Level Fusion Ranking\x1b[0m');
 
-  // Rating Normalization
   assert(normalizeRating(5.0) === 1.0, 'Rating 5.0 normalizes to 1.0');
   assert(normalizeRating(4.0) === 0.8, 'Rating 4.0 normalizes to 0.8');
   assert(normalizeRating(2.5) === 0.5, 'Rating 2.5 normalizes to 0.5');
 
-  // Price Normalization
   assert(normalizePriceScore(0) === 1.0, 'Free ride (₹0) receives top price score (1.0)');
   assert(normalizePriceScore(null) === 1.0, 'Free ride (null) receives top price score (1.0)');
   assert(normalizePriceScore(30) > normalizePriceScore(75), '₹30 ride scores higher than ₹75 ride');
   assert(normalizePriceScore(150) === 0.0, '₹150 ride reaches lower bound score (0.0)');
 
-  // 50/50 Fusion Calculation
-  // Candidate A: 4.8 Rating (norm: 0.96), Free Ride (norm: 1.0) -> (0.5*0.96) + (0.5*1.0) = 0.98
   const scoreA = calculateFusionScore(0.96, 1.0);
   assert(Math.abs(scoreA - 0.98) < 0.001, `Candidate A score is 0.98: got ${scoreA}`);
 
-  // Candidate B: 5.0 Rating (norm: 1.0), ₹90 Ride (norm: 0.4) -> (0.5*1.0) + (0.5*0.4) = 0.70
   const scoreB = calculateFusionScore(1.0, 0.4);
   assert(Math.abs(scoreB - 0.70) < 0.001, `Candidate B score is 0.70: got ${scoreB}`);
   assert(scoreA > scoreB, 'Candidate A (High Rating + Free) ranks higher than Candidate B (Paid)');
 
-  // --------------------------------------------------------------------------
-  // SUITE 6: Database Integration - Vehicle Registration & Deletion Guard
-  // --------------------------------------------------------------------------
   console.log('\n\x1b[36m[SUITE 6] Database Vehicle Registration & Deletion Guard\x1b[0m');
 
   try {
@@ -470,7 +419,6 @@ async function runTestSuite() {
     } else {
       const testUser = users[0];
 
-      // 1. Create a test vehicle
       const { data: testVehicle, error: vErr } = await supabaseAdmin
         .from('vehicles')
         .insert({
@@ -484,7 +432,6 @@ async function runTestSuite() {
 
       assert(!vErr && testVehicle?.id, 'Test vehicle successfully registered in Supabase');
 
-      // 2. Post an active ride linked to this vehicle
       const futureTime = new Date(Date.now() + 2 * 3600 * 1000).toISOString();
       const { data: testRide, error: rErr } = await supabaseAdmin
         .from('rides')
@@ -506,7 +453,6 @@ async function runTestSuite() {
 
       assert(!rErr && testRide?.id, 'Test ride successfully posted and linked to vehicle');
 
-      // 3. Test Deletion Guard: Check that active ride blocks vehicle deletion
       const { data: activeRides } = await supabaseAdmin
         .from('rides')
         .select('id')
@@ -518,7 +464,6 @@ async function runTestSuite() {
         'Deletion Guard accurately detects vehicle is assigned to an active ride'
       );
 
-      // 4. Cancel the ride
       const { error: cancelErr } = await supabaseAdmin
         .from('rides')
         .update({ status: 'cancelled', deleted_at: new Date().toISOString() })
@@ -526,7 +471,6 @@ async function runTestSuite() {
 
       assert(!cancelErr, 'Ride cancelled cleanly');
 
-      // 5. Now delete the vehicle (should succeed since no posted/departed rides remain)
       const { data: postCancelActive } = await supabaseAdmin
         .from('rides')
         .select('id')
@@ -538,7 +482,6 @@ async function runTestSuite() {
         'No active rides remaining on vehicle after cancellation'
       );
 
-      // Cleanup
       await supabaseAdmin.from('rides').delete().eq('id', testRide.id);
       await supabaseAdmin.from('vehicles').delete().eq('id', testVehicle.id);
       assert(true, 'Test artifacts cleaned up successfully');
@@ -547,21 +490,18 @@ async function runTestSuite() {
     console.error('Database suite error:', dbErr);
   }
 
-  // --------------------------------------------------------------------------
-  // SUITE 7: End-to-End Matching Pipeline Simulation
-  // --------------------------------------------------------------------------
   console.log('\n\x1b[36m[SUITE 7] End-to-End Search & Ranking Simulation\x1b[0m');
 
   const mockRides = [
     {
       id: 'ride-1',
       driver_id: 'driver-1',
-      origin_point: 'POINT(78.0322 30.3165)', // Clock Tower (0km detour)
+      origin_point: 'POINT(78.0322 30.3165)',
       origin_address_text: 'Clock Tower, Dehradun',
       destination_point: 'POINT(77.9944 30.2704)',
       departure_time: new Date(Date.now() + 3600 * 1000).toISOString(),
       available_seats: 3,
-      price_per_seat: 0, // Free!
+      price_per_seat: 0,
       gender_preference: 'no_preference',
       status: 'posted',
       users: {
@@ -576,7 +516,7 @@ async function runTestSuite() {
     {
       id: 'ride-2',
       driver_id: 'driver-2',
-      origin_point: 'POINT(78.0200 30.3000)', // ISBT area (~2km detour)
+      origin_point: 'POINT(78.0200 30.3000)',
       origin_address_text: 'ISBT Dehradun',
       destination_point: 'POINT(77.9944 30.2704)',
       departure_time: new Date(Date.now() + 3600 * 1000).toISOString(),
@@ -596,7 +536,7 @@ async function runTestSuite() {
     {
       id: 'ride-3',
       driver_id: 'driver-3',
-      origin_point: 'POINT(78.2676 30.0869)', // Rishikesh (>30km away, exceeds detour)
+      origin_point: 'POINT(78.2676 30.0869)',
       origin_address_text: 'Rishikesh Bypass',
       destination_point: 'POINT(77.9944 30.2704)',
       departure_time: new Date(Date.now() + 3600 * 1000).toISOString(),
@@ -619,7 +559,7 @@ async function runTestSuite() {
     pickup_lat: 30.3165,
     pickup_lng: 78.0322,
     pickup_address_text: 'Clock Tower',
-    max_detour_meters: 2500, // 2.5km realistic detour limit
+    max_detour_meters: 2500,
     gender_preference: 'no_preference'
   });
 
@@ -629,9 +569,6 @@ async function runTestSuite() {
   assert(rankedRides[0].final_score > rankedRides[1].final_score, 'Rides ordered descending by final_score');
   assert(excludedByGenderCount === 0, 'No rides excluded when gender preference is "no_preference"');
 
-  // --------------------------------------------------------------------------
-  // SUITE 8: Milestone 4.1 - Request creation, expiry, duplicates, 5-request cap
-  // --------------------------------------------------------------------------
   await runSection('SUITE 8] M4.1 Parallel Request Dispatch & Limits', async () => {
     const driver = await createTestUser('s8drv');
     const rider = await createTestUser('s8rid');
@@ -653,7 +590,6 @@ async function runTestSuite() {
     const onDeparted = await requestRide(departedRide.id, rider.id);
     assert(Boolean(onDeparted.error), 'Request on a non-"posted" ride is rejected', errText(onDeparted.error));
 
-    // 5-request cap + decline frees a slot
     const capRider = await createTestUser('s8cap');
     const capDriver = await createTestUser('s8capdrv');
     const rides = [];
@@ -680,9 +616,6 @@ async function runTestSuite() {
     assert(!afterDecline.error, 'Declining instantly frees the rider\'s request slot', errText(afterDecline.error));
   });
 
-  // --------------------------------------------------------------------------
-  // SUITE 9: Milestone 4.2 - Accept/decline, first-accept-wins, concurrency
-  // --------------------------------------------------------------------------
   await runSection('SUITE 9] M4.2 Atomic First-Accept-Wins', async () => {
     const driver = await createTestUser('s9drv');
     const stranger = await createTestUser('s9str');
@@ -699,14 +632,12 @@ async function runTestSuite() {
     const ok = await respondToRequest(reqId, driver.id, 'accepted');
     assert(!ok.error && (await getRequest(reqId)).status === 'accepted', 'Driver accepts: request becomes "accepted"', errText(ok.error));
 
-    // Assumes your RPC decrements seats on accept (the route's "No seats" error implies it does)
     assert((await getRide(ride.id)).available_seats === 2, 'Accepting decrements available_seats (3 -> 2)');
 
     const again = await respondToRequest(reqId, driver.id, 'declined');
     assert(Boolean(again.error), 'A request cannot be responded to twice', errText(again.error));
     assert((await getRequest(reqId)).status === 'accepted', 'Accepted request is not changed by a late decline');
 
-    // First accept auto-cancels the rider's other requests
     const multiRider = await createTestUser('s9multi');
     const multiDriver = await createTestUser('s9multidrv');
     const [rideX, rideY, rideZ] = [
@@ -726,7 +657,6 @@ async function runTestSuite() {
       `Accepting one request auto-cancels the rider's others (now: ${yStatus}, ${zStatus})`
     );
 
-    // Race: two drivers accept the same rider at the same moment
     const raceRider = await createTestUser('s9race');
     const dP = await createTestUser('s9dP');
     const dQ = await createTestUser('s9dQ');
@@ -751,9 +681,6 @@ async function runTestSuite() {
     assert(acceptedRows.length === 1, `Rider ends with exactly 1 accepted request (got ${acceptedRows.length})`);
   });
 
-  // --------------------------------------------------------------------------
-  // SUITE 10: Milestone 5.1 / 5.3 - Live ride registry (pure unit tests)
-  // --------------------------------------------------------------------------
   await runSection('SUITE 10] M5.3 Live GPS Registry & Stop Markers', async () => {
     const id = `unit-${RUN_TAG}`;
 
@@ -785,16 +712,12 @@ async function runTestSuite() {
     deactivateRide(fresh);
   });
 
-  // --------------------------------------------------------------------------
-  // SUITE 11: Milestone 5.1 / 5.2 - Notifications & chat privacy (DB level)
-  // --------------------------------------------------------------------------
   await runSection('SUITE 11] M5.1/5.2 Notifications & Chat Privacy', async () => {
     const driver = await createTestUser('s11drv');
     const riderA = await createTestUser('s11ridA');
     const riderB = await createTestUser('s11ridB');
     const ride = await createTestRide(driver.id, { seats: 3 });
 
-    // Always-write-then-emit: works (and persists) even with no socket server in this process
     const n = await createAndEmitNotification({
       userId: riderA.id,
       type: 'general',
@@ -814,7 +737,6 @@ async function runTestSuite() {
     const { data: others } = await supabaseAdmin.from('notifications').select('id').eq('user_id', riderB.id);
     assert(others.length === 0, 'Another user does not see this notification');
 
-    // Chat isolation: same query the GET /chat/:rideId/messages route uses
     const ins = (sender, receiver, content) =>
       supabaseAdmin.from('messages').insert({ ride_id: ride.id, sender_id: sender, receiver_id: receiver, content });
 
@@ -843,9 +765,6 @@ async function runTestSuite() {
     assert(Boolean(nullErr), 'Message content is required at the DB level');
   });
 
-  // --------------------------------------------------------------------------
-  // SUITE 12: Milestone 5.4 - No-show RPC (incident log + penalty, atomic)
-  // --------------------------------------------------------------------------
   await runSection('SUITE 12] M5.4 No-Show Flagging (DB function)', async () => {
     const driver = await createTestUser('s12drv');
     const stranger = await createTestUser('s12str');
@@ -856,8 +775,6 @@ async function runTestSuite() {
     const flag = (requestId, driverId) =>
       supabaseAdmin.rpc('flag_rider_no_show', { p_request_id: requestId, p_driver_id: driverId, p_penalty: 0.5 });
 
-    // Ride still "posted"
-            // Ride still "posted"
     const early = await flag(reqId, driver.id);
     assert((early.error?.message || '').includes('RIDE_NOT_DEPARTED'), 'No-show rejected while ride is not departed', errText(early.error));
 
@@ -905,7 +822,6 @@ async function runTestSuite() {
     const replay = await flag(reqId, driver.id);
     assert((replay.error?.message || '').includes('REQUEST_NOT_ACCEPTED'), 'A request cannot be flagged twice', errText(replay.error));
 
-    // Rating floor
     const lowRider = await createTestUser('s12low');
     await supabaseAdmin.from('users').update({ composite_rating: 1.2 }).eq('id', lowRider.id);
     const lowRide = await createTestRide(driver.id, { seats: 3 });
@@ -918,7 +834,6 @@ async function runTestSuite() {
     await flag(lowReqId, driver.id);
     assert(Number((await getUserRow(lowRider.id)).composite_rating) === 1.0, 'Rating never drops below the 1.0 floor');
 
-    // Double-tap race: only one penalty
     const raceRider = await createTestUser('s12race');
     const raceRide = await createTestRide(driver.id, { seats: 3 });
     const raceReqId = await makeAcceptedRequest(raceRide.id, raceRider.id, driver.id);
@@ -939,10 +854,6 @@ async function runTestSuite() {
     assert(raceIncidents.length === 1, 'Double-tap writes only one incident row');
   });
 
-  // --------------------------------------------------------------------------
-  // SUITE 13: Milestone 5.2-5.4 - End-to-end over real HTTP + Socket.IO
-  // (requires: backend running + `npm i -D socket.io-client`)
-  // --------------------------------------------------------------------------
   await runSection('SUITE 13] M5 End-to-End HTTP + Socket.IO', async () => {
     const healthy = await fetch(`${API_BASE}/health`).then((r) => r.ok).catch(() => false);
     if (!healthy) return skip(`Backend not reachable at ${API_BASE}. Start it with "npm run dev" to run this suite.`);
@@ -970,7 +881,6 @@ async function runTestSuite() {
         socket.once(event, handler);
       });
 
-    // --- Fixtures (real auth users) ---
     const driver = await createTestUser('e2edrv', { withAuth: true });
     const rider = await createTestUser('e2erid', { withAuth: true });
     const stranger = await createTestUser('e2estr', { withAuth: true });
@@ -982,7 +892,6 @@ async function runTestSuite() {
     const emptyRide = await createTestRide(driver.id, { seats: 3 });
     const reqId = await makeAcceptedRequest(ride.id, rider.id, driver.id);
 
-    // --- Chat access control (M5.2) ---
     const msgUrl = `/chat/${ride.id}/messages`;
     assert((await http('GET', msgUrl, null)).status === 401, 'Chat without token -> 401');
     assert((await http('GET', msgUrl, sTok)).status === 403, 'Non-participant cannot read chat -> 403');
@@ -1004,7 +913,6 @@ async function runTestSuite() {
       'Rider cannot message anyone except the driver -> 403'
     );
 
-    // Live delivery: rider socket gets driver's message instantly
     const riderConn = await connect(rTok);
     assert(riderConn.ok, 'Authenticated rider connects to Socket.IO', riderConn.error);
     const liveMsg = waitFor(riderConn.socket, 'new_message');
@@ -1016,13 +924,11 @@ async function runTestSuite() {
     const history = await http('GET', `${msgUrl}?partner_id=${driver.id}`, rTok);
     assert(history.json?.data?.messages?.length === 1, 'Rider can load history from the API');
 
-    // --- Socket authentication (M5.1) ---
     const anon = await connect(null);
     assert(anon.ok === false, 'Socket without token is rejected', anon.error);
     const badTok = await connect('not-a-real-token');
     assert(badTok.ok === false, 'Socket with invalid token is rejected', badTok.error);
 
-    // --- Depart rules (M5.3) ---
     const departEmpty = await http('PATCH', `/rides/${emptyRide.id}/depart`, dTok);
     assert(
       departEmpty.status === 400,
@@ -1049,7 +955,6 @@ async function runTestSuite() {
     const afterDepart = await http('POST', msgUrl, dTok, { receiver_id: rider.id, content: 'too late' });
     assert(afterDepart.status === 403, 'Chat closes after departure -> 403');
 
-    // --- Ride room access + GPS relay (M5.3) ---
     const strangerConn = await connect(sTok);
     const roomErr = waitFor(strangerConn.socket, 'room_error');
     strangerConn.socket.emit('join_ride_room', ride.id);
@@ -1067,25 +972,21 @@ async function runTestSuite() {
     await sleep(800);
     assert(locations.some((l) => l.lat === 30.1111), 'Driver\'s GPS is relayed to the accepted rider');
 
-    // Spoof attempt by a non-driver
     strangerConn.socket.emit('driver_location', { rideId: ride.id, lat: 10, lng: 10 });
     await sleep(800);
     assert(!locations.some((l) => l.lat === 10), 'Spoofed location from a non-driver is NOT relayed');
 
-    // Invalid coordinates ignored
-    await sleep(1600); // server throttle window
+    await sleep(1600);
     driverConn.socket.emit('driver_location', { rideId: ride.id, lat: 999, lng: 999 });
     await sleep(500);
     assert(!locations.some((l) => l.lat === 999), 'Out-of-range coordinates are ignored');
 
-    // GPS is never persisted
     const { data: rideRow } = await supabaseAdmin.from('rides').select('*').eq('id', ride.id).single();
     assert(
       !Object.keys(rideRow).some((k) => /^(lat|lng|latitude|longitude|location|gps)/i.test(k)),
       'No live-GPS columns exist on the rides row (relay-only, not stored)'
     );
 
-    // --- Arrival + no-show over HTTP (M5.4) ---
     assert((await http('PATCH', `/requests/not-a-uuid/no-show`, dTok)).status === 400, 'Malformed request id -> 400, not 500');
     assert((await http('PATCH', `/requests/${reqId}/arrived`, rTok)).status === 403, 'Rider cannot mark arrival -> 403');
     assert((await http('PATCH', `/requests/${reqId}/arrived`, sTok)).status === 403, 'Stranger cannot mark arrival -> 403');
@@ -1111,7 +1012,6 @@ async function runTestSuite() {
     assert((await http('GET', `/requests/pickups?ride_id=${ride.id}`, rTok)).status === 403, 'Rider cannot list pickups -> 403');
     assert((await http('GET', `/requests/pickups?ride_id=bad`, dTok)).status === 400, 'Pickups with bad ride_id -> 400');
 
-    // --- Completion stops the relay immediately (M5.3) ---
     const completedEvt = waitFor(riderConn.socket, 'ride_completed');
     const completed = await http('PATCH', `/rides/${ride.id}/complete`, dTok);
     assert(completed.status === 200, 'Driver completes the ride -> 200', `status ${completed.status}`);
@@ -1127,14 +1027,55 @@ async function runTestSuite() {
     assert((await http('PATCH', `/rides/${ride.id}/complete`, dTok)).status === 400, 'Completing twice -> 400');
   });
 
+  await runSection('SUITE 14] Custom Landmark Search & Disambiguation', async () => {
+    const tooShort = await searchPlaces('a');
+    assert(Array.isArray(tooShort) && tooShort.length === 0, 'Queries shorter than 2 characters return empty list');
+
+    const patel = await searchPlaces('Patel Nagar');
+    assert(patel.length >= 1, 'Custom query "Patel Nagar" returns Dehradun match');
+    assert(
+      patel[0].name.toLowerCase().includes('patel nagar') &&
+      Math.abs(patel[0].lat - 30.3075) < 0.05 &&
+      Math.abs(patel[0].lng - 78.0195) < 0.05,
+      `Top Patel Nagar match is in Dehradun (${patel[0]?.lat}, ${patel[0]?.lng})`
+    );
+
+    const isbt = await searchPlaces('ISBT');
+    assert(isbt.length >= 2, `Shared-name query "ISBT" returns multiple disambiguated options (got ${isbt.length})`);
+    assert(
+      isbt.every((p) => Number.isFinite(p.lat) && Number.isFinite(p.lng) && p.subtitle),
+      'Every place option includes coordinates and disambiguating subtitle'
+    );
+  });
+
+  await runSection('SUITE 15] M6 Composite Rating Recomputation', async () => {
+    assert(
+      calculateCompositeRating({ starsList: [], noShowCount: 0, lateCancellationCount: 0, completedRidesCount: 0 }) === 5.0,
+      'Brand new user with zero history defaults to 5.0'
+    );
+    assert(
+      calculateCompositeRating({ starsList: [5, 5, 4], noShowCount: 0, lateCancellationCount: 0, completedRidesCount: 3 }) === 4.7,
+      'Explicit stars [5, 5, 4] recompute to exact 1-decimal 4.7'
+    );
+    assert(
+      calculateCompositeRating({ starsList: [], noShowCount: 1, lateCancellationCount: 0, completedRidesCount: 0 }) === 4.5,
+      'One no-show with no ratings drops score from 5.0 to 4.5'
+    );
+    assert(
+      calculateCompositeRating({ starsList: [5, 4], noShowCount: 1, lateCancellationCount: 1, completedRidesCount: 5 }) === 3.9,
+      'Combined stars + no-show + late-cancel + completed recovery computes 3.9'
+    );
+    assert(
+      calculateCompositeRating({ starsList: [1], noShowCount: 5, lateCancellationCount: 2, completedRidesCount: 0 }) === 1.0,
+      'Composite score never drops below 1.0 floor'
+    );
+  });
+
   await runSection('CLEANUP] Removing test fixtures', async () => {
-    openSockets.forEach((s) => { try { s.close(); } catch { /* ignore */ } });
+    openSockets.forEach((s) => { try { s.close(); } catch {  } });
     await cleanupFixtures();
   });
 
-  // --------------------------------------------------------------------------
-  // Summary
-  // --------------------------------------------------------------------------
   console.log('\n======================================================');
   console.log(`   TOTAL TESTS: ${passedTests + failedTests}`);
   console.log(`   PASSED:      \x1b[32m${passedTests}\x1b[0m`);

@@ -1,29 +1,20 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { api } from '../services/api';
-import { X, MapPin, UserX, AlertCircle, Clock } from 'lucide-react';
 
 const SUGGESTED_WAIT_MIN = 5;
 
-// Soft guidance only. Nothing here disables a button.
 function hintFor(waitedMin) {
-  if (waitedMin < 2) {
-    return { text: 'Give your rider a minute to reach you.', ready: false };
-  }
-  if (waitedMin < SUGGESTED_WAIT_MIN) {
-    return { text: 'Riders often need a few minutes. Consider waiting a little longer.', ready: false };
-  }
-  return {
-    text: `You have waited ${waitedMin} min. If your rider has not appeared, you can mark a no-show.`,
-    ready: true
-  };
+  if (waitedMin < 2) return 'Give your rider a minute to reach you.';
+  if (waitedMin < SUGGESTED_WAIT_MIN) return 'Riders often need a few minutes. Consider waiting a little longer.';
+  return `Waited ${waitedMin} min. You may flag a no-show if rider is absent.`;
 }
 
-export default function PickupsModal({ isOpen, onClose, rideId }) {
+export default function PickupsModal({ isOpen, onClose, rideId, onToast }) {
   const [pickups, setPickups] = useState([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [busyId, setBusyId] = useState(null);
-  const [skewMs, setSkewMs] = useState(0); // server clock minus this device's clock
+  const [skewMs, setSkewMs] = useState(0);
   const [, setTick] = useState(0);
 
   const load = useCallback(async (showSpinner = false) => {
@@ -46,8 +37,7 @@ export default function PickupsModal({ isOpen, onClose, rideId }) {
   useEffect(() => {
     if (!isOpen) return;
     load(true);
-    // Re-render every 20s so the hint can advance. No per-second countdown on purpose.
-    const t = setInterval(() => setTick((n) => n + 1), 20000);
+    const t = setInterval(() => setTick((n) => n + 1), 15000);
     return () => clearInterval(t);
   }, [isOpen, load]);
 
@@ -61,6 +51,7 @@ export default function PickupsModal({ isOpen, onClose, rideId }) {
     setError('');
     try {
       await api.patch(`/requests/${p.request_id}/arrived`);
+      onToast && onToast('Arrival Sent', `Arrival alert sent to ${p.name}.`);
       await load();
     } catch (err) {
       setError(err.message || 'Failed to mark arrival.');
@@ -72,20 +63,18 @@ export default function PickupsModal({ isOpen, onClose, rideId }) {
   const handleNoShow = async (p) => {
     const waitedMin = Math.floor(waitedSeconds(p.arrived_at) / 60);
     const tooEarly = waitedMin < SUGGESTED_WAIT_MIN;
-
-    const message =
+    const msg =
       `Mark ${p.name} as a no-show?\n\n` +
-      (tooEarly
-        ? `You have only waited about ${waitedMin} min (we suggest ${SUGGESTED_WAIT_MIN}).\n\n`
-        : '') +
+      (tooEarly ? `You have only waited about ${waitedMin} min (we suggest ${SUGGESTED_WAIT_MIN}).\n\n` : '') +
       'This cannot be undone and lowers their reliability rating.';
 
-    if (!window.confirm(message)) return;
+    if (!window.confirm(msg)) return;
 
     setBusyId(p.request_id);
     setError('');
     try {
       await api.patch(`/requests/${p.request_id}/no-show`);
+      onToast && onToast('No-Show Recorded', `Flagged No-Show for ${p.name}.`, 'warning');
       await load();
     } catch (err) {
       setError(err.message || 'Failed to flag no-show.');
@@ -97,126 +86,101 @@ export default function PickupsModal({ isOpen, onClose, rideId }) {
 
   return (
     <div
+      className="fixed inset-0 z-50 bg-on-surface/40 flex items-center justify-center p-4"
       onClick={onClose}
-      style={{
-        position: 'fixed', inset: 0, background: 'rgba(15, 23, 42, 0.65)',
-        backdropFilter: 'blur(4px)', display: 'flex', alignItems: 'center',
-        justifyContent: 'center', zIndex: 1100, padding: '16px'
-      }}
     >
       <div
+        className="w-full max-w-md max-h-[88vh] overflow-y-auto bg-surface border border-outline rounded-xl p-6 shadow-xl flex flex-col gap-4"
         onClick={(e) => e.stopPropagation()}
-        style={{
-          background: '#fff', borderRadius: '16px', width: '100%', maxWidth: '480px',
-          maxHeight: '88vh', overflowY: 'auto', padding: '22px', position: 'relative'
-        }}
       >
-        <button onClick={onClose} style={{ position: 'absolute', top: '16px', right: '16px', background: 'none', color: '#94a3b8' }}>
-          <X size={20} />
-        </button>
-
-        <h3 style={{ fontSize: '1.2rem', fontWeight: 800, color: '#0f172a', display: 'flex', alignItems: 'center', gap: '8px' }}>
-          <MapPin size={20} color="#2563eb" /> Pickups
-        </h3>
-        <p style={{ fontSize: '0.78rem', color: '#64748b', margin: '4px 0 14px' }}>
-          Use this screen only while your vehicle is stopped.
-        </p>
+        <header className="flex items-start justify-between gap-3">
+          <div>
+            <h2 className="font-headline text-headline-md text-on-surface">Pickups Checklist</h2>
+            <p className="font-body text-body-sm text-on-surface-variant mt-0.5">
+              Mark arrival at each rider&apos;s pickup landmark.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close"
+            className="w-9 h-9 rounded-full border border-outline flex items-center justify-center text-on-surface-variant hover:text-on-surface shrink-0"
+          >
+            <span className="material-symbols-outlined text-[20px]" aria-hidden="true">close</span>
+          </button>
+        </header>
 
         {error && (
-          <div style={{ display: 'flex', gap: '8px', alignItems: 'center', padding: '10px 12px', borderRadius: '8px', background: '#fef2f2', border: '1px solid #fecaca', color: '#b91c1c', fontSize: '0.82rem', marginBottom: '12px' }}>
-            <AlertCircle size={16} /> <span>{error}</span>
+          <div className="rounded-md bg-error-container border border-error/20 p-3 text-on-error-container font-body text-body-sm">
+            {error}
           </div>
         )}
 
-        {loading && <div style={{ textAlign: 'center', color: '#64748b', padding: '20px' }}>Loading...</div>}
+        {loading && pickups.length === 0 ? (
+          <p className="font-body text-body-md text-on-surface-variant text-center py-6">Loading passengers...</p>
+        ) : pickups.length === 0 ? (
+          <p className="font-body text-body-md text-on-surface-variant text-center py-6">No accepted passengers on this ride.</p>
+        ) : (
+          <div className="flex flex-col gap-3">
+            {pickups.map((p) => {
+              const arrived = Boolean(p.arrived_at);
+              const secs = arrived ? waitedSeconds(p.arrived_at) : 0;
+              const mins = Math.floor(secs / 60);
+              const remSecs = secs % 60;
+              const busy = busyId === p.request_id;
 
-        {!loading && pickups.length === 0 && !error && (
-          <div style={{ textAlign: 'center', color: '#64748b', padding: '24px', background: '#f8fafc', borderRadius: '12px', fontSize: '0.85rem' }}>
-            No accepted riders on this ride.
-          </div>
-        )}
-
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-          {pickups.map((p) => {
-            const isBusy = busyId === p.request_id;
-            const waitedMin = p.arrived_at ? Math.floor(waitedSeconds(p.arrived_at) / 60) : 0;
-            const hint = p.arrived_at ? hintFor(waitedMin) : null;
-
-            return (
-              <div key={p.request_id} style={{ border: '1px solid #e2e8f0', borderRadius: '12px', padding: '14px' }}>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                    <div style={{
-                      width: '36px', height: '36px', borderRadius: '50%', background: '#2563eb',
-                      color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 800
-                    }}>
-                      {(p.name || 'S').charAt(0).toUpperCase()}
+              return (
+                <div
+                  key={p.request_id}
+                  className="p-3.5 rounded-lg border border-outline bg-surface-subtle flex flex-col gap-2.5"
+                >
+                  <div className="flex items-center justify-between gap-3">
+                    <div>
+                      <p className="font-title text-title-md text-on-surface">{p.name}</p>
+                      {p.status === 'no_show' ? (
+                        <p className="font-body text-body-sm text-on-error-container">Flagged as No-Show</p>
+                      ) : arrived ? (
+                        <p className="font-body text-body-sm text-on-surface-variant tabular-nums">
+                          Arrived • Waiting {mins}m {remSecs}s
+                        </p>
+                      ) : (
+                        <p className="font-body text-body-sm text-on-surface-variant">En route to pickup point</p>
+                      )}
                     </div>
-                    <div style={{ fontWeight: 800, color: '#0f172a' }}>{p.name}</div>
+
+                    {p.status === 'no_show' ? (
+                      <span className="px-2.5 py-1 rounded-full bg-error-container text-on-error-container font-label text-label-sm">
+                        No-Show
+                      </span>
+                    ) : !arrived ? (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => handleArrived(p)}
+                        className="px-3 py-1.5 rounded-md bg-primary text-on-primary hover:bg-primary-hover font-label text-label-md shrink-0 disabled:opacity-60"
+                      >
+                        {busy ? 'Saving...' : "I've Arrived at Pickup"}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => handleNoShow(p)}
+                        className="px-3 py-1.5 rounded-md bg-error-container text-on-error-container font-label text-label-md shrink-0 disabled:opacity-60"
+                      >
+                        Flag No-Show
+                      </button>
+                    )}
                   </div>
 
-                  {p.status === 'no_show' && (
-                    <span style={{ padding: '3px 10px', borderRadius: '9999px', background: '#fef2f2', color: '#b91c1c', fontSize: '0.72rem', fontWeight: 700 }}>
-                      No-show
-                    </span>
+                  {p.status !== 'no_show' && arrived && (
+                    <p className="font-body text-body-sm text-on-surface-muted">{hintFor(mins)}</p>
                   )}
                 </div>
-
-                {p.status === 'no_show' ? (
-                  <div style={{ marginTop: '10px', fontSize: '0.8rem', color: '#64748b' }}>
-                    Marked as a no-show. You can continue your ride.
-                  </div>
-                ) : !p.arrived_at ? (
-                  <button
-                    onClick={() => handleArrived(p)}
-                    disabled={isBusy}
-                    style={{
-                      marginTop: '12px', width: '100%', padding: '12px', borderRadius: '10px',
-                      background: '#2563eb', color: '#fff', fontWeight: 800, fontSize: '0.9rem',
-                      opacity: isBusy ? 0.6 : 1
-                    }}
-                  >
-                    {isBusy ? 'Notifying rider...' : "I've arrived at pickup"}
-                  </button>
-                ) : (
-                  <>
-                    <div style={{ marginTop: '10px', display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.8rem', color: '#475569', fontWeight: 600 }}>
-                      <Clock size={14} />
-                      Arrived {waitedMin < 1 ? 'just now' : `${waitedMin} min ago`}
-                    </div>
-
-                    <div style={{
-                      marginTop: '8px', padding: '9px 11px', borderRadius: '8px', fontSize: '0.78rem',
-                      background: hint.ready ? '#fffbeb' : '#f8fafc',
-                      border: `1px solid ${hint.ready ? '#fde68a' : '#e2e8f0'}`,
-                      color: hint.ready ? '#92400e' : '#64748b'
-                    }}>
-                      {hint.text}
-                    </div>
-
-                    {/* Always enabled. The hint only changes emphasis. */}
-                    <button
-                      onClick={() => handleNoShow(p)}
-                      disabled={isBusy}
-                      style={{
-                        marginTop: '10px', width: '100%', padding: '11px', borderRadius: '10px',
-                        display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px',
-                        fontWeight: 800, fontSize: '0.88rem',
-                        background: hint.ready ? '#dc2626' : '#fff',
-                        color: hint.ready ? '#fff' : '#b91c1c',
-                        border: hint.ready ? 'none' : '1px solid #fecaca',
-                        opacity: isBusy ? 0.6 : 1
-                      }}
-                    >
-                      <UserX size={16} />
-                      {isBusy ? 'Saving...' : "Rider didn't show up"}
-                    </button>
-                  </>
-                )}
-              </div>
-            );
-          })}
-        </div>
+              );
+            })}
+          </div>
+        )}
       </div>
     </div>
   );

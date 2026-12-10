@@ -1,8 +1,7 @@
-// In-memory only. Nothing here touches the database (Phase-1: GPS is ephemeral).
-const activeRides = new Map();  // rideId -> { driverId, lastLocation, lastEmitAt }
-const stoppedRides = new Map(); // rideId -> stoppedAt (blocks fallback reactivation)
+const activeRides = new Map();
+const stoppedRides = new Map();
 
-const STOPPED_TTL_MS = 60 * 60 * 1000; // markers are only needed briefly
+const STOPPED_TTL_MS = 60 * 60 * 1000;
 
 function pruneStopped() {
   const cutoff = Date.now() - STOPPED_TTL_MS;
@@ -11,7 +10,6 @@ function pruneStopped() {
   }
 }
 
-// Explicit departure (depart route). Clears any stopped marker.
 export function activateRide(rideId, driverId) {
   stoppedRides.delete(rideId);
   const existing = activeRides.get(rideId);
@@ -22,7 +20,6 @@ export function activateRide(rideId, driverId) {
   });
 }
 
-// Fallback after a server restart. Refuses if the ride was completed/cancelled.
 export function restoreRide(rideId, driverId) {
   if (stoppedRides.has(rideId)) return false;
   activeRides.set(rideId, { driverId, lastLocation: null, lastEmitAt: 0 });

@@ -17,7 +17,6 @@ class SimilarityResponse(BaseModel):
     success: bool
     results: List[SimilarityResult]
 
-# Global model cache to avoid re-instantiating 100MB+ model on every HTTP request
 _model_instance = None
 
 def get_model():

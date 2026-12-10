@@ -59,6 +59,9 @@ scratch/
 
 # Internal Documentation & College Submission Files (Keep local only)
 Documentation/
+Documentation.zip
+PWA Design/
+supabase/.temp/
 *.docx
 *.pdf
 Phase_1_Team_Roadmap.html

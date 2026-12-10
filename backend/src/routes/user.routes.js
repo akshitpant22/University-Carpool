@@ -4,10 +4,6 @@ import { verifyAuth } from '../middleware/auth.js';
 
 const router = express.Router();
 
-/**
- * GET /api/v1/users/me
- * Returns full authenticated user profile
- */
 router.get('/me', verifyAuth, async (req, res) => {
   try {
     const { data: user, error } = await supabaseAdmin
@@ -66,10 +62,6 @@ router.get('/me', verifyAuth, async (req, res) => {
   }
 });
 
-/**
- * PATCH /api/v1/users/me
- * Update editable profile details
- */
 router.patch('/me', verifyAuth, async (req, res) => {
   try {
     const {
@@ -89,7 +81,16 @@ router.patch('/me', verifyAuth, async (req, res) => {
 
     if (phone_number !== undefined) updates.phone_number = phone_number;
     if (parent_contact_number !== undefined) updates.parent_contact_number = parent_contact_number;
-    if (upi_id !== undefined) updates.upi_id = upi_id;
+    if (upi_id !== undefined) {
+      const trimmedUpi = String(upi_id || '').trim();
+      if (trimmedUpi && !/^[a-zA-Z0-9._-]{2,}@[a-zA-Z0-9.-]{2,}$/.test(trimmedUpi)) {
+        return res.status(400).json({
+          success: false,
+          error: { code: 'INVALID_UPI_ID', message: 'Please enter a valid UPI ID (e.g. yourname@okicici or 9876543210@ybl).' }
+        });
+      }
+      updates.upi_id = trimmedUpi || null;
+    }
     if (dl_number !== undefined) updates.dl_number = dl_number;
     if (branch !== undefined) updates.branch = branch;
     if (course !== undefined) updates.course = course;
@@ -123,10 +124,6 @@ router.patch('/me', verifyAuth, async (req, res) => {
   }
 });
 
-/**
- * POST /api/v1/users/me/id-card
- * Saves storage path of uploaded ID card image
- */
 router.post('/me/id-card', verifyAuth, async (req, res) => {
   try {
     let { storage_path, file_base64, file_ext } = req.body;
@@ -138,13 +135,11 @@ router.post('/me/id-card', verifyAuth, async (req, res) => {
       });
     }
 
-    // If base64 file data is passed, upload using supabaseAdmin (bypasses RLS)
     if (file_base64) {
       const ext = file_ext || 'jpg';
       const fileName = `${req.user.id}/student_id_${Date.now()}.${ext}`;
       const buffer = Buffer.from(file_base64.replace(/^data:image\/\w+;base64,/, ''), 'base64');
 
-      // Try 'id_cards' first, then 'id-cards'
       let uploadResult = await supabaseAdmin.storage
         .from('id_cards')
         .upload(fileName, buffer, { contentType: `image/${ext}`, upsert: true });
@@ -200,10 +195,6 @@ router.post('/me/id-card', verifyAuth, async (req, res) => {
   }
 });
 
-/**
- * GET /api/v1/users/:id/public
- * Public-safe profile view (intentionally excludes phone, parent contact, ID card)
- */
 router.get('/:id/public', verifyAuth, async (req, res) => {
   try {
     const { id } = req.params;

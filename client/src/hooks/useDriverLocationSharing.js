@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { socket } from '../socket';
 
 export default function useDriverLocationSharing(rideId) {
-  // idle | waiting | sharing | offline | denied | unsupported | error
+
   const [status, setStatus] = useState('idle');
   const lastEmitRef = useRef(0);
   const lastPayloadRef = useRef(null);
@@ -30,7 +30,7 @@ export default function useDriverLocationSharing(rideId) {
     const handleDisconnect = () => setStatus('offline');
 
     const handleConnect = () => {
-      // Resume immediately with the last known position
+
       if (lastPayloadRef.current) {
         sendLocation(lastPayloadRef.current);
       } else {
@@ -48,13 +48,12 @@ export default function useDriverLocationSharing(rideId) {
           rideId, lat: latitude, lng: longitude, accuracy, speed, heading
         };
 
-        // Nothing can reach riders while disconnected
         if (!socket.connected) {
           setStatus('offline');
           return;
         }
 
-        if (Date.now() - lastEmitRef.current < 3000) return; // 1 update per 3s
+        if (Date.now() - lastEmitRef.current < 3000) return;
         sendLocation(lastPayloadRef.current);
       },
       (err) => setStatus(err.code === 1 ? 'denied' : 'error'),

@@ -1,49 +1,211 @@
-:root {
-  --primary: #2563eb;
-  --primary-hover: #1d4ed8;
-  --bg-main: #f8fafc;
-  --bg-card: #ffffff;
-  --text-primary: #0f172a;
-  --text-secondary: #64748b;
-  --border: #e2e8f0;
-  --radius: 12px;
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body {
+    background-color: #F7F7F5;
+    color: #18181B;
+    font-family: 'Instrument Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
 }
 
-* {
-  box-sizing: border-box;
-  margin: 0;
-  padding: 0;
+.material-symbols-outlined {
+  display: inline-block;
+  width: 1em;
+  height: 1em;
+  line-height: 1 !important;
+  box-sizing: content-box;
+  overflow: hidden;
+  white-space: nowrap;
+  direction: ltr;
+  vertical-align: middle;
 }
 
-body {
-  font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-  background-color: var(--bg-main);
-  color: var(--text-primary);
-  -webkit-font-smoothing: antialiased;
+@keyframes portalFloatSlow {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(28px, -22px, 0) scale(1.06);
+  }
 }
 
-button {
-  cursor: pointer;
-  border: none;
-  font-family: inherit;
-  transition: all 0.2s ease;
+@keyframes portalFloatReverse {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(-24px, 26px, 0) scale(1.08);
+  }
 }
 
-button:hover {
-  filter: brightness(1.05);
+@keyframes portalCardEnter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
 }
 
-button:active {
-  transform: scale(0.98);
+@keyframes portalSlideFromLeft {
+  from {
+    opacity: 0;
+    transform: translate3d(-16px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
 }
 
-input, select, textarea {
-  font-family: inherit;
-  outline: none;
-  transition: border-color 0.2s, box-shadow 0.2s;
+@keyframes portalSlideFromRight {
+  from {
+    opacity: 0;
+    transform: translate3d(16px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
 }
 
-input:focus, select:focus, textarea:focus {
-  border-color: #2563eb !important;
-  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.15) !important;
+@keyframes portalDashFlow {
+  to {
+    stroke-dashoffset: -48;
+  }
+}
+
+.animate-portal-float-slow {
+  animation: portalFloatSlow 12s ease-in-out infinite;
+}
+
+.animate-portal-float-reverse {
+  animation: portalFloatReverse 15s ease-in-out infinite;
+}
+
+.animate-portal-card {
+  animation: portalCardEnter 0.45s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-portal-slide-left {
+  animation: portalSlideFromLeft 0.32s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-portal-slide-right {
+  animation: portalSlideFromRight 0.32s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-portal-dash {
+  animation: portalDashFlow 3.5s linear infinite;
+}
+
+@keyframes cardRise {
+  0% {
+    opacity: 0;
+    transform: translateY(16px) scale(0.985);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes headingFade {
+  0% {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes routeGlide {
+  0% {
+    opacity: 0;
+    transform: translateX(-28px) translateY(8px);
+  }
+  20% {
+    opacity: 1;
+  }
+  80% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+    transform: translateX(28px) translateY(-8px);
+  }
+}
+
+@keyframes routeGlideUpper {
+  0% {
+    opacity: 0;
+    transform: translateX(36px) translateY(6px);
+  }
+  20% {
+    opacity: 1;
+  }
+  80% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+    transform: translateX(-36px) translateY(-6px);
+  }
+}
+
+@keyframes routeDashScroll {
+  to {
+    stroke-dashoffset: -68;
+  }
+}
+
+@keyframes waypointPulse {
+  0%, 100% {
+    transform: scale(0.95);
+    opacity: 0.35;
+  }
+  50% {
+    transform: scale(1.45);
+    opacity: 0.75;
+  }
+}
+
+.animate-heading-enter {
+  animation: headingFade 220ms cubic-bezier(0.2, 0, 0, 1) both;
+}
+
+.animate-card-enter {
+  animation: cardRise 260ms cubic-bezier(0.2, 0, 0, 1) both;
+}
+
+.animate-route-dot {
+  animation: routeGlide 3.2s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.animate-route-dot-upper {
+  animation: routeGlideUpper 4.2s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.animate-route-dash {
+  animation: routeDashScroll 4.5s linear infinite;
+}
+
+.animate-route-dash-slow {
+  animation: routeDashScroll 7s linear infinite reverse;
+}
+
+.animate-waypoint-pulse {
+  animation: waypointPulse 2.8s ease-in-out infinite;
+}
+
+.dot-grid-bg {
+  background-image: radial-gradient(rgba(232, 243, 240, 0.14) 1px, transparent 1px);
+  background-size: 24px 24px;
 }

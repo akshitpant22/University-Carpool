@@ -4,10 +4,6 @@ import { verifyAuth, requireVerified } from '../middleware/auth.js';
 
 const router = express.Router();
 
-/**
- * GET /api/v1/vehicles/mine
- * List all vehicles registered by the authenticated user
- */
 router.get('/mine', verifyAuth, async (req, res) => {
   try {
     const { data: vehicles, error } = await supabaseAdmin
@@ -36,10 +32,6 @@ router.get('/mine', verifyAuth, async (req, res) => {
   }
 });
 
-/**
- * POST /api/v1/vehicles
- * Register a new vehicle with auto-derived seat capacity
- */
 router.post('/', verifyAuth, async (req, res) => {
   try {
     const { vehicle_type, vehicle_number, seat_capacity } = req.body;
@@ -61,12 +53,11 @@ router.post('/', verifyAuth, async (req, res) => {
       });
     }
 
-    // Auto-derive seat capacity if not explicitly provided or validated
     let derivedSeats = 1;
     if (vehicle_type === 'car') {
       derivedSeats = seat_capacity ? Math.max(1, Math.min(8, parseInt(seat_capacity, 10))) : 4;
     } else {
-      derivedSeats = 1; // 2-wheelers take 1 passenger seat in carpool context
+      derivedSeats = 1;
     }
 
     const { data: newVehicle, error } = await supabaseAdmin
@@ -103,16 +94,11 @@ router.post('/', verifyAuth, async (req, res) => {
   }
 });
 
-/**
- * PATCH /api/v1/vehicles/:id
- * Update details of a registered vehicle
- */
 router.patch('/:id', verifyAuth, async (req, res) => {
   try {
     const { id } = req.params;
     const { vehicle_number, seat_capacity } = req.body;
 
-    // Check ownership
     const { data: vehicle, error: checkErr } = await supabaseAdmin
       .from('vehicles')
       .select('*')
@@ -162,15 +148,10 @@ router.patch('/:id', verifyAuth, async (req, res) => {
   }
 });
 
-/**
- * DELETE /api/v1/vehicles/:id
- * Deletion Guard: Blocked if vehicle is associated with any ride where status IN ('posted', 'departed')
- */
 router.delete('/:id', verifyAuth, async (req, res) => {
   try {
     const { id } = req.params;
 
-    // 1. Verify ownership
     const { data: vehicle, error: fetchErr } = await supabaseAdmin
       .from('vehicles')
       .select('id, user_id')
@@ -185,7 +166,6 @@ router.delete('/:id', verifyAuth, async (req, res) => {
       });
     }
 
-    // 2. SRS Deletion Guard: Check active rides
     const { data: activeRides, error: rideCheckErr } = await supabaseAdmin
       .from('rides')
       .select('id, status, departure_time')
@@ -203,7 +183,6 @@ router.delete('/:id', verifyAuth, async (req, res) => {
       });
     }
 
-    // 3. Delete vehicle
     const { error: deleteErr } = await supabaseAdmin
       .from('vehicles')
       .delete()

@@ -5,18 +5,60 @@ import { rankCandidateRides } from '../services/matching.service.js';
 import { getIO } from '../config/socket.js';
 import { createAndEmitNotification } from '../services/notification.service.js';
 import { activateRide, deactivateRide } from '../services/liveRide.service.js';
+import { recomputeCompositeRating } from '../services/rating.service.js';
 
 const router = express.Router();
 
-// Fixed GEHU Dehradun Campus Coordinates (PostGIS: POINT(longitude latitude))
 const GEHU_CAMPUS_LNG = 77.9944;
 const GEHU_CAMPUS_LAT = 30.2704;
 const GEHU_CAMPUS_ADDRESS = 'Graphic Era Hill University (GEHU Campus), Dehradun';
 
-/**
- * POST /api/v1/rides
- * Driver posts an ad-hoc ride to campus
- */
+function buildPaymentSettlement(ride, driverProfile) {
+  const amount = ride?.price_per_seat ? Number(ride.price_per_seat) : 0;
+  const isFree = !Number.isFinite(amount) || amount <= 0;
+  const driverUpi = driverProfile?.upi_id ? String(driverProfile.upi_id).trim() : null;
+  const driverName = driverProfile?.name || 'GEHU Driver';
+
+  const upiUri = !isFree && driverUpi
+    ? `upi://pay?pa=${encodeURIComponent(driverUpi)}&pn=${encodeURIComponent(driverName)}&am=${amount.toFixed(2)}&cu=INR&tn=${encodeURIComponent(`GEHU Carpool: ${ride.origin_address_text || 'Campus Ride'}`)}`
+    : null;
+
+  return {
+    is_free: isFree,
+    amount: isFree ? 0 : amount,
+    driver_id: ride.driver_id,
+    driver_name: driverName,
+    driver_upi_id: driverUpi,
+    upi_uri: upiUri
+  };
+}
+
+async function incrementCompletedAndRecompute(userIds) {
+  const uniqueIds = [...new Set((userIds || []).filter(Boolean))];
+  for (const uid of uniqueIds) {
+    try {
+      const { data: uRow } = await supabaseAdmin
+        .from('users')
+        .select('completed_rides_count')
+        .eq('id', uid)
+        .maybeSingle();
+
+      if (uRow) {
+        await supabaseAdmin
+          .from('users')
+          .update({
+            completed_rides_count: (uRow.completed_rides_count || 0) + 1,
+            updated_at: new Date().toISOString()
+          })
+          .eq('id', uid);
+        await recomputeCompositeRating(uid);
+      }
+    } catch (err) {
+      console.error('[Complete] Failed updating completed count/rating for', uid, err.message);
+    }
+  }
+}
+
 router.post('/', verifyAuth, requireVerified, async (req, res) => {
   try {
     const {
@@ -31,10 +73,33 @@ router.post('/', verifyAuth, requireVerified, async (req, res) => {
       dl_number
     } = req.body;
 
-    // 1. Validate Driving License (conditionally required when offering a ride)
+    const { data: existingActiveRide, error: activeCheckErr } = await supabaseAdmin
+      .from('rides')
+      .select('id, status, origin_address_text, departure_time')
+      .eq('driver_id', req.user.id)
+      .in('status', ['posted', 'departed'])
+      .is('deleted_at', null)
+      .limit(1)
+      .maybeSingle();
+
+    if (activeCheckErr) {
+      throw activeCheckErr;
+    }
+
+    if (existingActiveRide) {
+      return res.status(409).json({
+        success: false,
+        error: {
+          code: 'ACTIVE_RIDE_EXISTS',
+          message: 'You already have an active ride. Complete or cancel your current ride before offering a new one.',
+          active_ride: existingActiveRide
+        }
+      });
+    }
+
     let userDl = req.user.profile?.dl_number;
     if (!userDl && dl_number) {
-      // Save provided DL to user profile
+
       await supabaseAdmin
         .from('users')
         .update({ dl_number: dl_number.trim(), updated_at: new Date().toISOString() })
@@ -52,7 +117,6 @@ router.post('/', verifyAuth, requireVerified, async (req, res) => {
       });
     }
 
-    // 2. Validate Vehicle Ownership & Capacity
     if (!vehicle_id) {
       return res.status(400).json({
         success: false,
@@ -74,7 +138,6 @@ router.post('/', verifyAuth, requireVerified, async (req, res) => {
       });
     }
 
-    // 3. Validate Seats
     const seatCount = parseInt(available_seats, 10);
     if (isNaN(seatCount) || seatCount < 1 || seatCount > vehicle.seat_capacity) {
       return res.status(400).json({
@@ -86,7 +149,6 @@ router.post('/', verifyAuth, requireVerified, async (req, res) => {
       });
     }
 
-    // 4. Validate Departure Time (Must be in the future)
     if (!departure_time) {
       return res.status(400).json({
         success: false,
@@ -102,7 +164,6 @@ router.post('/', verifyAuth, requireVerified, async (req, res) => {
       });
     }
 
-    // 5. Commute Direction & Coordinates (Anchor to GEHU Campus)
     const isFromCampus = req.body.commute_direction === 'from_campus';
     const lng = origin_lng !== undefined ? parseFloat(origin_lng) : GEHU_CAMPUS_LNG;
     const lat = origin_lat !== undefined ? parseFloat(origin_lat) : GEHU_CAMPUS_LAT;
@@ -112,18 +173,17 @@ router.post('/', verifyAuth, requireVerified, async (req, res) => {
     let formattedOriginText;
 
     if (isFromCampus) {
-      // Return commute: Driver starts at GEHU Campus and drops peers off on way to destination
+
       originPointWKT = `POINT(${GEHU_CAMPUS_LNG} ${GEHU_CAMPUS_LAT})`;
       destPointWKT = `POINT(${lng} ${lat})`;
       formattedOriginText = `GEHU Campus → ${origin_address_text.trim()}`;
     } else {
-      // Morning / Exam commute: Driver starts at home landmark and heads towards GEHU Campus
+
       originPointWKT = `POINT(${lng} ${lat})`;
       destPointWKT = `POINT(${GEHU_CAMPUS_LNG} ${GEHU_CAMPUS_LAT})`;
       formattedOriginText = origin_address_text.trim();
     }
 
-    // 6. Price & Gender Preference
     const parsedPrice = price_per_seat !== undefined && price_per_seat !== null && price_per_seat !== ''
       ? Math.max(0, parseFloat(price_per_seat))
       : null;
@@ -132,7 +192,6 @@ router.post('/', verifyAuth, requireVerified, async (req, res) => {
       ? 'same_gender_only'
       : 'no_preference';
 
-    // 7. Insert Ride
     const { data: newRide, error: insertErr } = await supabaseAdmin
       .from('rides')
       .insert({
@@ -176,10 +235,6 @@ router.post('/', verifyAuth, requireVerified, async (req, res) => {
   }
 });
 
-/**
- * GET /api/v1/rides/mine
- * Driver's view of rides they have offered (active & past)
- */
 router.get('/mine', verifyAuth, async (req, res) => {
   try {
     const { data: rides, error } = await supabaseAdmin
@@ -242,11 +297,6 @@ router.get('/mine', verifyAuth, async (req, res) => {
   }
 });
 
-/**
- * GET /api/v1/rides/search
- * Milestone 3: Rider Search & Detour Matching Engine
- * Runs: PostGIS detour proximity -> Mutual gender filter -> ML address similarity -> 50/50 fusion ranking
- */
 router.get('/search', verifyAuth, async (req, res) => {
   try {
     const {
@@ -254,7 +304,7 @@ router.get('/search', verifyAuth, async (req, res) => {
       pickup_lng,
       pickup_address_text,
       departure_time,
-      time_window_minutes = 180,
+      time_window_minutes = 120,
       max_detour_meters = 1500,
       gender_preference = 'no_preference',
       rider_gender,
@@ -263,30 +313,30 @@ router.get('/search', verifyAuth, async (req, res) => {
       exclude_own = 'false'
     } = req.query;
 
-    // Time window calculation:
-    // If departure_time provided and not in flexible mode, check within window (+- 12 hours)
-    // Otherwise, check all active upcoming rides from current time onwards
     let depWindowStart;
     let depWindowEnd;
+    let appliedWindowMinutes = null;
 
     const isFlexible = flexible_time === 'true' || !departure_time;
 
     if (!isFlexible && departure_time) {
       const targetTime = new Date(departure_time);
       if (!isNaN(targetTime.getTime())) {
-        // Broaden search to +- 12 hours of the selected departure day
-        depWindowStart = new Date(targetTime.getTime() - 12 * 60 * 60 * 1000).toISOString();
-        depWindowEnd = new Date(targetTime.getTime() + 12 * 60 * 60 * 1000).toISOString();
+        const parsedWindow = parseInt(time_window_minutes, 10);
+        appliedWindowMinutes = Number.isFinite(parsedWindow)
+          ? Math.min(Math.max(parsedWindow, 15), 720)
+          : 120;
+        depWindowStart = new Date(targetTime.getTime() - appliedWindowMinutes * 60 * 1000).toISOString();
+        depWindowEnd = new Date(targetTime.getTime() + appliedWindowMinutes * 60 * 1000).toISOString();
       }
     }
 
     if (!depWindowStart) {
-      // Default: all active upcoming rides (from 30 mins ago up to 72 hours ahead)
-      depWindowStart = new Date(Date.now() - 30 * 60 * 1000).toISOString();
-      depWindowEnd = new Date(Date.now() + 72 * 60 * 60 * 1000).toISOString();
+
+      depWindowStart = new Date().toISOString();
+      depWindowEnd = null;
     }
 
-    // Step 1: Base database query for active rides
     let query = supabaseAdmin
       .from('rides')
       .select(`
@@ -299,18 +349,48 @@ router.get('/search', verifyAuth, async (req, res) => {
       .gt('available_seats', 0)
       .gte('departure_time', depWindowStart)
       .gt('departure_time', new Date().toISOString())
-      .lte('departure_time', depWindowEnd);
+      .order('departure_time', { ascending: true });
 
-    // Only exclude rider's own rides if explicitly requested (in testing/driver view, we tag is_own_ride)
+    if (depWindowEnd) {
+      query = query.lte('departure_time', depWindowEnd);
+    }
+
     if (exclude_own === 'true' && req.user?.id) {
       query = query.neq('driver_id', req.user.id);
     }
 
-    let { data: rawRides, error: fetchErr } = await query;
+    const { data: rawRides, error: fetchErr } = await query;
 
-    // Fallback: If no rides match the strict time window, expand to all upcoming rides
-    if ((!rawRides || rawRides.length === 0) && !isFlexible) {
-      const fallbackQuery = await supabaseAdmin
+    if (fetchErr) {
+      console.error('[GET /rides/search] DB query error:', fetchErr);
+      return res.status(500).json({
+        success: false,
+        error: { code: 'SEARCH_FAILED', message: fetchErr.message }
+      });
+    }
+
+    const safeRawRides = rawRides || [];
+
+    const matchingContext = {
+      pickup_lat,
+      pickup_lng,
+      pickup_address_text: pickup_address_text || '',
+      max_detour_meters: parseFloat(max_detour_meters) || 1500,
+      gender_preference,
+      rider_gender: rider_gender || req.user?.profile?.gender || req.user?.user_metadata?.gender || 'male',
+      commute_direction,
+      current_user_id: req.user?.id || null
+    };
+
+    const {
+      rankedRides,
+      excludedByGenderCount,
+      genderExcludedRides
+    } = await rankCandidateRides(safeRawRides, matchingContext);
+
+    let otherTimesCount = 0;
+    if (!isFlexible && appliedWindowMinutes !== null && rankedRides.length === 0) {
+      let otherQuery = supabaseAdmin
         .from('rides')
         .select(`
           *,
@@ -320,49 +400,30 @@ router.get('/search', verifyAuth, async (req, res) => {
         .eq('status', 'posted')
         .is('deleted_at', null)
         .gt('available_seats', 0)
-        .gt('departure_time', new Date().toISOString())
-        .order('departure_time', { ascending: true });
+        .gt('departure_time', new Date().toISOString());
 
-      if (fallbackQuery.data && fallbackQuery.data.length > 0) {
-        rawRides = fallbackQuery.data;
+      if (exclude_own === 'true' && req.user?.id) {
+        otherQuery = otherQuery.neq('driver_id', req.user.id);
+      }
+
+      const { data: otherRaw } = await otherQuery;
+      if (otherRaw && otherRaw.length > 0) {
+        const otherMatched = await rankCandidateRides(otherRaw, matchingContext);
+        otherTimesCount = otherMatched.rankedRides.length;
       }
     }
 
-    if (fetchErr && (!rawRides || rawRides.length === 0)) {
-      console.error('[GET /rides/search] DB query error:', fetchErr);
-      return res.status(500).json({
-        success: false,
-        error: { code: 'SEARCH_FAILED', message: fetchErr.message }
-      });
-    }
-
-    // Enrich driver gender so mutual gender compatibility filter accurately matches same_gender_only rides
-    const safeRawRides = rawRides || [];
-
-    // Step 2 & 3: Run through Matching Engine (Route Corridor Detour, Gender, ML similarity, 50/50 Fusion)
-   
-    const {
-      rankedRides,
-      excludedByGenderCount,
-      genderExcludedRides
-    } = await rankCandidateRides(safeRawRides, {
-      pickup_lat,
-      pickup_lng,
-      pickup_address_text: pickup_address_text || '',
-      max_detour_meters: parseFloat(max_detour_meters) || 1500,
-      gender_preference,
-      rider_gender: rider_gender || req.user?.profile?.gender || req.user?.user_metadata?.gender || 'male',
-      commute_direction,
-      current_user_id: req.user?.id || null
-    });
-  return res.status(200).json({
-    success: true,
-    data: {
-      results: rankedRides,
-      total_matches: rankedRides.length,
-      excluded_by_gender_count: excludedByGenderCount,
-      gender_excluded_rides: genderExcludedRides
-    }
+    return res.status(200).json({
+      success: true,
+      data: {
+        results: rankedRides,
+        total_matches: rankedRides.length,
+        excluded_by_gender_count: excludedByGenderCount,
+        gender_excluded_rides: genderExcludedRides,
+        strict_time_applied: Boolean(!isFlexible && appliedWindowMinutes !== null),
+        time_window_minutes: appliedWindowMinutes,
+        other_times_count: otherTimesCount
+      }
     });
     } catch (err) {
       console.error('[GET /rides/search] Error:', err);
@@ -374,11 +435,8 @@ router.get('/search', verifyAuth, async (req, res) => {
         }
       });
     }
-    }); 
-/**
- * GET /api/v1/rides/:id
- * Retrieve details of a specific ride
- */
+    });
+
 router.get('/:id', verifyAuth, async (req, res) => {
   try {
     const { id } = req.params;
@@ -415,10 +473,6 @@ router.get('/:id', verifyAuth, async (req, res) => {
   }
 );
 
-/**
- * PATCH /api/v1/rides/:id/depart
- * Driver starts the ride. Requires at least one accepted rider.
- */
 router.patch('/:id/depart', verifyAuth, async (req, res) => {
   try {
     const { id } = req.params;
@@ -439,7 +493,6 @@ router.patch('/:id/depart', verifyAuth, async (req, res) => {
       });
     }
 
-    // Atomic: flips only if the ride is still 'posted' and owned by this driver
     const { data: ride, error: updateErr } = await supabaseAdmin
       .from('rides')
       .update({ status: 'departed' })
@@ -459,7 +512,6 @@ router.patch('/:id/depart', verifyAuth, async (req, res) => {
       });
     }
 
-    // Leftover pending requests can no longer be fulfilled
     await supabaseAdmin
       .from('ride_requests')
       .update({ status: 'expired', responded_at: new Date().toISOString() })
@@ -496,11 +548,6 @@ router.patch('/:id/depart', verifyAuth, async (req, res) => {
   }
 });
 
-/**
- * PATCH /api/v1/rides/:id/complete
- * Driver completes a departed ride. Stops the live relay immediately.
- * (Milestone 6.1 will extend this with the UPI QR flow.)
- */
 router.patch('/:id/complete', verifyAuth, async (req, res) => {
   try {
     const { id } = req.params;
@@ -523,27 +570,46 @@ router.patch('/:id/complete', verifyAuth, async (req, res) => {
       });
     }
 
-    // 1. Stop accepting location updates right now
     deactivateRide(id);
 
-    // 2. Tell riders, then kick everyone out of the ride room
-    const { data: accepted } = await supabaseAdmin
-      .from('ride_requests')
-      .select('rider_id')
-      .eq('ride_id', id)
-      .eq('status', 'accepted')
-      .is('deleted_at', null);
+    const [{ data: accepted }, { data: driverProfile }] = await Promise.all([
+      supabaseAdmin
+        .from('ride_requests')
+        .select('rider_id')
+        .eq('ride_id', id)
+        .eq('status', 'accepted')
+        .is('deleted_at', null),
+      supabaseAdmin
+        .from('users')
+        .select('id, name, upi_id')
+        .eq('id', req.user.id)
+        .maybeSingle()
+    ]);
+
+    const acceptedList = accepted || [];
+    const payment = buildPaymentSettlement(ride, driverProfile);
+
+    await incrementCompletedAndRecompute([
+      ride.driver_id,
+      ...acceptedList.map((rq) => rq.rider_id)
+    ]);
 
     try {
       const io = getIO();
-      for (const rq of accepted || []) {
-        io.to(`user_${rq.rider_id}`).emit('ride_completed', { rideId: id });
+      for (const rq of acceptedList) {
+        io.to(`user_${rq.rider_id}`).emit('ride_completed', {
+          rideId: id,
+          ride,
+          payment
+        });
         try {
           await createAndEmitNotification({
             userId: rq.rider_id,
             type: 'ride_completed',
             title: 'Ride completed',
-            body: 'Your ride has been marked as completed.',
+            body: payment.is_free
+              ? 'Your ride is complete. Please rate your driver!'
+              : `Your ride is complete (₹${payment.amount} fuel share). Open My Requests to pay via UPI & rate your driver.`,
             relatedRideId: id
           });
         } catch (e) {
@@ -557,7 +623,7 @@ router.patch('/:id/complete', verifyAuth, async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      data: { ride, message: 'Ride completed.' }
+      data: { ride, payment, message: 'Ride completed.' }
     });
   } catch (err) {
     console.error('[PATCH /rides/:id/complete] Error:', err);
@@ -568,15 +634,101 @@ router.patch('/:id/complete', verifyAuth, async (req, res) => {
   }
 });
 
-/**
- * PATCH /api/v1/rides/:id/cancel
- * Driver cancels an ad-hoc posted ride
- */
+router.get('/:id/settlement', verifyAuth, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const userId = req.user.id;
+
+    const { data: ride, error: rideErr } = await supabaseAdmin
+      .from('rides')
+      .select('id, driver_id, origin_address_text, departure_time, price_per_seat, status')
+      .eq('id', id)
+      .is('deleted_at', null)
+      .maybeSingle();
+
+    if (rideErr) throw rideErr;
+    if (!ride) {
+      return res.status(404).json({
+        success: false,
+        error: { code: 'RIDE_NOT_FOUND', message: 'Ride not found.' }
+      });
+    }
+
+    const { data: accepted } = await supabaseAdmin
+      .from('ride_requests')
+      .select('rider_id')
+      .eq('ride_id', id)
+      .eq('status', 'accepted')
+      .is('deleted_at', null);
+
+    const acceptedIds = (accepted || []).map((r) => r.rider_id);
+    const isDriver = ride.driver_id === userId;
+    const isAcceptedRider = acceptedIds.includes(userId);
+
+    if (!isDriver && !isAcceptedRider) {
+      return res.status(403).json({
+        success: false,
+        error: { code: 'FORBIDDEN', message: 'Only ride participants can view settlement details.' }
+      });
+    }
+
+    const [{ data: driverProfile }, { data: existingRatings }] = await Promise.all([
+      supabaseAdmin
+        .from('users')
+        .select('id, name, upi_id, composite_rating')
+        .eq('id', ride.driver_id)
+        .maybeSingle(),
+      supabaseAdmin
+        .from('ratings')
+        .select('id, rater_id, ratee_id, stars, comment, created_at')
+        .eq('ride_id', id)
+        .eq('rater_id', userId)
+    ]);
+
+    const ratingByRatee = Object.fromEntries((existingRatings || []).map((r) => [r.ratee_id, r]));
+    const payment = buildPaymentSettlement(ride, driverProfile);
+
+    let ridersToRate = [];
+    if (isDriver && acceptedIds.length > 0) {
+      const { data: riderProfiles } = await supabaseAdmin
+        .from('users')
+        .select('id, name, composite_rating')
+        .in('id', acceptedIds);
+      ridersToRate = (riderProfiles || []).map((u) => ({
+        id: u.id,
+        name: u.name,
+        composite_rating: u.composite_rating,
+        my_rating: ratingByRatee[u.id] || null
+      }));
+    }
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        ride,
+        payment,
+        driver: driverProfile ? {
+          id: driverProfile.id,
+          name: driverProfile.name,
+          composite_rating: driverProfile.composite_rating
+        } : null,
+        my_rating_for_driver: ratingByRatee[ride.driver_id] || null,
+        riders_to_rate: ridersToRate
+      }
+    });
+  } catch (err) {
+    console.error('[GET /rides/:id/settlement] Error:', err);
+    return res.status(500).json({
+      success: false,
+      error: { code: 'SERVER_ERROR', message: 'Failed to load ride settlement.' }
+    });
+  }
+});
+
 router.patch('/:id/cancel', verifyAuth, async (req, res) => {
   try {
     const { id } = req.params;
 
-    // Check ride ownership
     const { data: ride, error: fetchErr } = await supabaseAdmin
       .from('rides')
       .select('*')
@@ -598,7 +750,6 @@ router.patch('/:id/cancel', verifyAuth, async (req, res) => {
       });
     }
 
-    // Update ride to cancelled and soft delete
     const { data: updatedRide, error: updateErr } = await supabaseAdmin
       .from('rides')
       .update({
@@ -616,7 +767,6 @@ router.patch('/:id/cancel', verifyAuth, async (req, res) => {
       });
     }
 
-    // Auto-cancel any active/pending requests and notify affected riders via Socket.IO
     const { data: cancelledRequests, error: requestCancelErr } =
       await supabaseAdmin
         .from('ride_requests')
@@ -631,14 +781,30 @@ router.patch('/:id/cancel', verifyAuth, async (req, res) => {
     if (requestCancelErr) {
       console.error('[Ride Cancellation] Request update failed:', requestCancelErr);
     } else if (cancelledRequests?.length) {
-      const socket = getIO();
+      try {
+        const socket = getIO();
 
-      for (const request of cancelledRequests) {
-        socket.to(`user_${request.rider_id}`).emit('ride_cancelled', {
-          rideId: id,
-          requestId: request.id,
-          message: 'The driver has cancelled this ride.'
-        });
+        for (const request of cancelledRequests) {
+          socket.to(`user_${request.rider_id}`).emit('ride_cancelled', {
+            rideId: id,
+            requestId: request.id,
+            message: 'The driver has cancelled this ride.'
+          });
+
+          try {
+            await createAndEmitNotification({
+              userId: request.rider_id,
+              type: 'general',
+              title: 'Ride cancelled by driver',
+              body: `Your ride from ${ride.origin_address_text} has been cancelled by the driver.`,
+              relatedRideId: id
+            });
+          } catch (notifyErr) {
+            console.error('[Ride Cancellation] Notification failed:', notifyErr.message);
+          }
+        }
+      } catch (socketErr) {
+        console.error('[Ride Cancellation] Socket error:', socketErr.message);
       }
     }
     return res.status(200).json({
